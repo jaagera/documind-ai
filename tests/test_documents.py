@@ -100,3 +100,212 @@ def test_document_without_readable_text_is_rejected(
         document_service.ingest_file("empty.txt", b"   ")
 
     assert list(upload_dir.iterdir()) == []
+
+
+def test_failed_manifest_write_rolls_back_document_and_chunks(
+    monkeypatch, tmp_path
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    deleted_documents = []
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["First chunk"],
+    )
+
+    def fake_add_chunks(texts, metadatas, ids):
+        assert texts == ["First chunk"]
+
+    def fake_delete_chunks(document_id):
+        deleted_documents.append(document_id)
+
+    def fail_manifest_write(documents):
+        raise OSError("Simulated manifest write failure")
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        fake_add_chunks,
+    )
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.delete_document_chunks",
+        fake_delete_chunks,
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "_write_manifest",
+        fail_manifest_write,
+    )
+
+    with pytest.raises(OSError, match="Simulated manifest write failure"):
+        document_service.ingest_file(
+            "sample.txt",
+            b"This is a sample document.",
+        )
+
+    assert len(deleted_documents) == 1
+    assert list(upload_dir.iterdir()) == []
+    assert document_service.list_documents() == []
+
+
+def test_failed_vector_cleanup_still_removes_uploaded_file(
+    monkeypatch, tmp_path
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    deletion_attempts = []
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["First chunk"],
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids: None,
+    )
+
+    def fail_vector_deletion(document_id):
+        deletion_attempts.append(document_id)
+        raise RuntimeError("Simulated vector deletion failure")
+
+    def fail_manifest_write(documents):
+        raise OSError("Simulated manifest write failure")
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.delete_document_chunks",
+        fail_vector_deletion,
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "_write_manifest",
+        fail_manifest_write,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated manifest write failure",
+    ):
+        document_service.ingest_file(
+            "sample.txt",
+            b"This is a sample document.",
+        )
+
+    assert len(deletion_attempts) == 1
+    assert list(upload_dir.iterdir()) == []
+    assert document_service.list_documents() == []
+
+
+def test_failed_manifest_write_preserves_document_during_deletion(
+    monkeypatch, tmp_path
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    # Create the temporary upload directory.
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    document = {
+        "id": "test-document-123",
+        "filename": "sample.txt",
+        "file_type": "txt",
+        "pages": 1,
+        "chunks": 1,
+    }
+
+    # Create a sample uploaded file.
+    stored_file = upload_dir / "test-document-123.txt"
+    stored_file.write_text("Sample content", encoding="utf-8")
+
+    # Create the initial manifest.
+    document_service._write_manifest([document])
+
+    deletion_attempts = []
+
+    def fake_delete_chunks(document_id):
+        deletion_attempts.append(document_id)
+
+    def fail_manifest_write(documents):
+        raise OSError("Simulated manifest write failure")
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.delete_document_chunks",
+        fake_delete_chunks,
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "_write_manifest",
+        fail_manifest_write,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated manifest write failure",
+    ):
+        document_service.remove_document("test-document-123")
+
+    assert stored_file.exists()
+    assert document_service.list_documents() == [document]
+    assert deletion_attempts == []
+
+def test_failed_file_deletion_preserves_document_and_vectors(
+    monkeypatch, tmp_path
+):
+    from pathlib import Path
+
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    document = {
+        "id": "test-document-456",
+        "filename": "sample.txt",
+        "file_type": "txt",
+        "pages": 1,
+        "chunks": 1,
+    }
+
+    stored_file = upload_dir / "test-document-456.txt"
+    stored_file.write_text("Sample content", encoding="utf-8")
+
+    document_service._write_manifest([document])
+
+    deletion_attempts = []
+
+    def fake_delete_chunks(document_id):
+        deletion_attempts.append(document_id)
+
+    original_unlink = Path.unlink
+
+    def fail_file_deletion(self, *args, **kwargs):
+        if self == stored_file:
+            raise OSError("Simulated file deletion failure")
+
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.delete_document_chunks",
+        fake_delete_chunks,
+    )
+
+    monkeypatch.setattr(
+        Path,
+        "unlink",
+        fail_file_deletion,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated file deletion failure",
+    ):
+        document_service.remove_document("test-document-456")
+
+    assert stored_file.exists()
+    assert document_service.list_documents() == [document]
+    assert deletion_attempts == []

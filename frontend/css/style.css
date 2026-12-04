@@ -1,0 +1,297 @@
+
+/* =================================
+   1. GLOBAL STYLES
+================================= */
+
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+body {
+    font-family: Arial, Helvetica, sans-serif;
+    background: #0b1120;
+    color: #e2e8f0;
+}
+
+button,
+input {
+    font: inherit;
+}
+
+button {
+    cursor: pointer;
+}
+
+/* =================================
+   2. APP LAYOUT
+================================= */
+
+.app-container {
+    display: flex;
+    min-height: 100vh;
+}
+
+/* =================================
+   3. SIDEBAR
+================================= */
+
+.sidebar {
+    width: 250px;
+    background: #111827;
+    border-right: 1px solid #263247;
+    padding: 30px 20px;
+    display: flex;
+    flex-direction: column;
+}
+
+.brand h2 {
+    font-size: 23px;
+    margin-bottom: 45px;
+}
+
+.brand span {
+    color: #3b82f6;
+}
+
+.sidebar nav {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.nav-link {
+    text-decoration: none;
+    color: #94a3b8;
+    padding: 13px;
+    border-radius: 8px;
+    transition: 0.3s;
+}
+
+.nav-link:hover,
+.nav-link.active {
+    background: #1e3a8a;
+    color: white;
+}
+
+.sidebar-bottom {
+    margin-top: auto;
+    color: #64748b;
+    font-size: 12px;
+}
+
+/* =================================
+   4. MAIN CONTENT
+================================= */
+
+.main-content {
+    flex: 1;
+    padding: 35px;
+    max-width: 1500px;
+    margin: 0 auto;
+    width: 100%;
+}
+
+.topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 35px;
+}
+
+.topbar h1 {
+    font-size: 25px;
+}
+
+.status {
+    background: #172554;
+    color: #60a5fa;
+    padding: 8px 15px;
+    border-radius: 20px;
+    font-size: 13px;
+}
+
+/* =================================
+   5. UPLOAD SECTION
+================================= */
+
+.upload-section {
+    background: #111827;
+    border: 1px solid #263247;
+    padding: 25px;
+    border-radius: 12px;
+    margin-bottom: 30px;
+}
+
+.upload-section h2,
+.chat-header h2 {
+    font-size: 19px;
+    margin-bottom: 10px;
+}
+
+.upload-section > p,
+.chat-header p {
+    color: #94a3b8;
+    font-size: 14px;
+    margin-bottom: 20px;
+}
+
+.upload-box {
+    border: 2px dashed #334155;
+    border-radius: 10px;
+    padding: 30px;
+    text-align: center;
+}
+
+.upload-box label {
+    display: block;
+    cursor: pointer;
+    margin-bottom: 18px;
+}
+
+.upload-box label span {
+    font-size: 35px;
+    color: #3b82f6;
+}
+
+.upload-box label p {
+    color: #94a3b8;
+    margin-top: 8px;
+}
+
+.upload-box button,
+.chat-form button {
+    background: #2563eb;
+    color: white;
+    border: none;
+    padding: 11px 20px;
+    border-radius: 7px;
+    transition: 0.3s;
+}
+
+.upload-box button:hover,
+.chat-form button:hover {
+    background: #1d4ed8;
+}
+
+/* =================================
+   6. DOCUMENT LIST
+================================= */
+
+#document-list {
+    margin-top: 20px;
+}
+
+.document-item {
+    background: #1e293b;
+    padding: 13px;
+    border-radius: 7px;
+    margin-top: 10px;
+}
+
+/* =================================
+   7. CHAT SECTION
+================================= */
+
+.chat-section {
+    background: #111827;
+    border: 1px solid #263247;
+    padding: 25px;
+    border-radius: 12px;
+}
+
+.chat-messages {
+    min-height: 300px;
+    max-height: 450px;
+    overflow-y: auto;
+    padding: 20px 0;
+}
+
+.welcome-message {
+    text-align: center;
+    padding: 80px 15px;
+    color: #94a3b8;
+}
+
+.welcome-message h3 {
+    color: #e2e8f0;
+    margin-bottom: 12px;
+}
+
+/* =================================
+   8. CHAT FORM
+================================= */
+
+.chat-form {
+    display: flex;
+    gap: 12px;
+    border-top: 1px solid #263247;
+    padding-top: 20px;
+}
+
+.chat-form input {
+    flex: 1;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 13px;
+    color: white;
+    outline: none;
+}
+
+.chat-form input:focus {
+    border-color: #3b82f6;
+}
+
+.chat-form input::placeholder {
+    color: #64748b;
+}
+
+/* =================================
+   9. RESPONSIVE DESIGN
+================================= */
+
+@media (max-width: 768px) {
+
+    .sidebar {
+        width: 75px;
+        padding: 20px 10px;
+    }
+
+    .brand h2 {
+        font-size: 12px;
+        margin-bottom: 30px;
+    }
+
+    .nav-link {
+        font-size: 11px;
+        padding: 10px 5px;
+        text-align: center;
+    }
+
+    .sidebar-bottom {
+        display: none;
+    }
+
+    .main-content {
+        padding: 20px 12px;
+    }
+
+    .topbar h1 {
+        font-size: 18px;
+    }
+
+    .upload-section,
+    .chat-section {
+        padding: 16px;
+    }
+
+    .chat-form {
+        flex-direction: column;
+    }
+
+    .chat-form button {
+        width: 100%;
+    }
+}

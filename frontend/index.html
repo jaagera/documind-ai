@@ -1,0 +1,114 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <meta name="description" content="DocuMind AI - Your intelligent document assistant">
+
+    <title>DocuMind AI | Document Assistant</title>
+
+    <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+
+    <div class="app-container">
+
+        <!-- Sidebar -->
+        <aside class="sidebar">
+            <div class="brand">
+                <h2>DocuMind <span>AI</span></h2>
+            </div>
+
+            <nav>
+                <a href="#" class="nav-link active">Chat</a>
+                <a href="#" class="nav-link">Documents</a>
+            </nav>
+
+            <div class="sidebar-bottom">
+                <p>Powered by RAG Technology</p>
+            </div>
+        </aside>
+
+        <!-- Main Content -->
+        <main class="main-content">
+
+            <header class="topbar">
+                <h1>Document Assistant</h1>
+                <span class="status">AI Assistant</span>
+            </header>
+
+            <!-- Document Upload -->
+            <section class="upload-section">
+                <h2>Your Documents</h2>
+
+                <p>Upload documents to start asking questions.</p>
+
+                <div class="upload-box">
+                    <input
+                        type="file"
+                        id="document-input"
+                        accept=".pdf,.txt"
+                        hidden
+                    >
+
+                    <label for="document-input">
+                        <span>+</span>
+                        <p>Choose a PDF or TXT document</p>
+                    </label>
+
+                    <button id="upload-button">
+                        Upload Document
+                    </button>
+                </div>
+
+                <div id="document-list">
+                    <!-- Uploaded documents will appear here -->
+                </div>
+            </section>
+
+            <!-- Chat Interface -->
+            <section class="chat-section">
+
+                <div class="chat-header">
+                    <h2>Ask Your Documents</h2>
+                    <p>Get answers based on your uploaded content.</p>
+                </div>
+
+                <div id="chat-messages" class="chat-messages">
+                    <div class="welcome-message">
+                        <h3>Welcome to DocuMind AI!</h3>
+                        <p>
+                            Upload a document and ask me anything
+                            about its contents.
+                        </p>
+                    </div>
+                </div>
+
+                <form id="chat-form" class="chat-form">
+
+                    <input
+                        type="text"
+                        id="question-input"
+                        placeholder="Ask a question about your documents..."
+                        required
+                    >
+
+                    <button type="submit" id="send-button">
+                        Send
+                    </button>
+
+                </form>
+
+            </section>
+
+        </main>
+
+    </div>
+
+    <script src="js/app.js"></script>
+
+</body>
+</html>

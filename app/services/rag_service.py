@@ -8,7 +8,7 @@ from app.rag.vector_store import search_chunks
 
 # Maximum accepted cosine distance.
 # Lower distances indicate more relevant matches.
-MAX_RETRIEVAL_DISTANCE = 0.65
+MAX_RETRIEVAL_DISTANCE = 0.75
 
 
 SYSTEM_PROMPT = """

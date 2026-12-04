@@ -75,3 +75,57 @@ def delete_document_chunks(document_id: str) -> None:
 
 def count_chunks() -> int:
     return _collection.count()
+def get_document_chunks(document_id: str) -> list[dict]:
+    """Retrieve all chunks belonging to a specific document."""
+
+    if not document_id or not document_id.strip():
+        raise ValueError("Document ID cannot be empty.")
+
+    result = _collection.get(
+        where={"document_id": document_id},
+        include=["documents", "metadatas", "embeddings"],
+    )
+
+    ids = result.get("ids") or []
+    documents = result.get("documents") or []
+    metadatas = result.get("metadatas") or []
+    embeddings = result.get("embeddings")
+
+    if embeddings is None:
+        embeddings = []
+
+    matches = []
+
+    for chunk_id, document, metadata, embedding in zip(
+        ids, documents, metadatas, embeddings
+    ):
+        matches.append({
+            "id": chunk_id,
+            "text": document,
+            "metadata": metadata or {},
+            "embedding": embedding.tolist(),
+            "distance": None,
+        })
+
+    matches.sort(
+        key=lambda match: (
+            match["metadata"].get("page", 0),
+            match["metadata"].get("chunk_index", 0),
+        )
+    )
+
+    return matches
+
+
+def restore_document_chunks(chunks: list[dict]) -> None:
+    """Restore document chunks using their original IDs and embeddings."""
+
+    if not chunks:
+        return
+
+    _collection.upsert(
+        ids=[chunk["id"] for chunk in chunks],
+        documents=[chunk["text"] for chunk in chunks],
+        metadatas=[chunk["metadata"] for chunk in chunks],
+        embeddings=[chunk["embedding"] for chunk in chunks],
+    )
