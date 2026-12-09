@@ -22,7 +22,7 @@ def add_chunks(chunks: list[str], metadatas: list[dict], ids: list[str]) -> None
 
     vectors = _embedder.encode(
         chunks,
-        normalize_embeddings=True
+        normalize_embeddings=True,
     ).tolist()
 
     _collection.add(
@@ -42,7 +42,7 @@ def search_chunks(question: str, top_k: int = 4) -> list[dict]:
 
     vector = _embedder.encode(
         [question],
-        normalize_embeddings=True
+        normalize_embeddings=True,
     ).tolist()
 
     result = _collection.query(
@@ -75,10 +75,12 @@ def delete_document_chunks(document_id: str) -> None:
 
 def count_chunks() -> int:
     return _collection.count()
+
+
 def get_document_chunks(document_id: str) -> list[dict]:
     """Retrieve all chunks belonging to a specific document."""
 
-    if not document_id or not document_id.strip():
+    if not isinstance(document_id, str) or not document_id.strip():
         raise ValueError("Document ID cannot be empty.")
 
     result = _collection.get(
@@ -91,19 +93,36 @@ def get_document_chunks(document_id: str) -> list[dict]:
     metadatas = result.get("metadatas") or []
     embeddings = result.get("embeddings")
 
+    if not ids:
+        return []
+
     if embeddings is None:
-        embeddings = []
+        raise ValueError("Document chunks are missing embeddings.")
+
+    if not (
+        len(ids) == len(documents)
+        == len(metadatas) == len(embeddings)
+    ):
+        raise ValueError("Document chunk data is incomplete.")
 
     matches = []
 
     for chunk_id, document, metadata, embedding in zip(
         ids, documents, metadatas, embeddings
     ):
+        if document is None or metadata is None or embedding is None:
+            raise ValueError("Document chunk data is incomplete.")
+
+        if hasattr(embedding, "tolist"):
+            embedding = embedding.tolist()
+        else:
+            embedding = list(embedding)
+
         matches.append({
             "id": chunk_id,
             "text": document,
-            "metadata": metadata or {},
-            "embedding": embedding.tolist(),
+            "metadata": metadata,
+            "embedding": embedding,
             "distance": None,
         })
 
