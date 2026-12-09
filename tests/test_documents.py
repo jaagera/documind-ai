@@ -309,3 +309,101 @@ def test_failed_file_deletion_preserves_document_and_vectors(
     assert stored_file.exists()
     assert document_service.list_documents() == [document]
     assert deletion_attempts == []
+
+def test_vector_deletion_failure_restores_document_and_original_chunks(
+    monkeypatch, tmp_path
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    document = {
+        "id": "recovery-document-789",
+        "filename": "recovery.txt",
+        "file_type": "txt",
+        "pages": 1,
+        "chunks": 2,
+    }
+
+    original_content = b"Original document content."
+
+    stored_file = upload_dir / "recovery-document-789.txt"
+    stored_file.write_bytes(original_content)
+
+    document_service._write_manifest([document])
+
+    original_chunks = [
+        {
+            "id": "recovery-document-789-0-0",
+            "text": "First original chunk",
+            "metadata": {
+                "document_id": "recovery-document-789",
+                "page": 0,
+                "chunk_index": 0,
+            },
+            "embedding": [0.1, 0.2],
+            "distance": None,
+        },
+        {
+            "id": "recovery-document-789-0-1",
+            "text": "Second original chunk",
+            "metadata": {
+                "document_id": "recovery-document-789",
+                "page": 0,
+                "chunk_index": 1,
+            },
+            "embedding": [0.3, 0.4],
+            "distance": None,
+        },
+    ]
+
+    restored_chunks = []
+    deletion_attempts = []
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.get_document_chunks",
+        lambda document_id: original_chunks,
+    )
+
+    def fail_vector_deletion(document_id):
+        deletion_attempts.append(document_id)
+        raise RuntimeError("Simulated vector deletion failure")
+
+    def capture_restored_chunks(chunks):
+        restored_chunks.extend(chunks)
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.delete_document_chunks",
+        fail_vector_deletion,
+    )
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.restore_document_chunks",
+        capture_restored_chunks,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Simulated vector deletion failure",
+    ):
+        document_service.remove_document(
+            "recovery-document-789"
+        )
+
+    # The original uploaded file must be restored.
+    assert stored_file.exists()
+    assert stored_file.read_bytes() == original_content
+
+    # The original manifest entry must be restored.
+    assert document_service.list_documents() == [document]
+
+    # The vector deletion must have been attempted.
+    assert deletion_attempts == ["recovery-document-789"]
+
+    # Both original chunks must be restored with their original IDs.
+    assert [chunk["id"] for chunk in restored_chunks] == [
+        "recovery-document-789-0-0",
+        "recovery-document-789-0-1",
+    ]
+
+    # Original text, metadata and embeddings must survive.
+    assert restored_chunks == original_chunks
