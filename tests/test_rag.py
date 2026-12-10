@@ -222,10 +222,15 @@ def test_candidate_pool_is_larger_than_final_result(monkeypatch):
     )
 
 
+
 def test_duplicate_chunks_are_not_selected_twice(monkeypatch):
     first = sample_match()
 
     duplicate = sample_match()
+    duplicate["text"] = (
+        "  PYTHON IS A PROGRAMMING LANGUAGE "
+        "CREATED BY GUIDO VAN ROSSUM.  "
+    )
     duplicate["metadata"] = {
         "filename": "another_file.txt",
         "page": 2,
@@ -251,6 +256,8 @@ def test_duplicate_chunks_are_not_selected_twice(monkeypatch):
 
     assert answer == "Python is a programming language."
     assert len(sources) == 1
+    assert sources[0]["filename"] == "python_guide.txt"
+
 
 
 def test_distinct_chunks_are_preserved(monkeypatch):
