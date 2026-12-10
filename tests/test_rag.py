@@ -19,6 +19,22 @@ def sample_match():
     }
 
 
+def configure_fake_gemini(monkeypatch, response_text):
+    """Configure a fake Gemini client for testing."""
+    fake_client = Mock()
+    fake_client.models.generate_content.return_value = SimpleNamespace(
+        text=response_text
+    )
+
+    monkeypatch.setattr(
+        rag_service.genai,
+        "Client",
+        lambda **kwargs: fake_client,
+    )
+
+    return fake_client
+
+
 def test_missing_gemini_api_key(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "")
 
@@ -35,8 +51,8 @@ def test_invalid_top_k(monkeypatch):
 
 def test_no_retrieved_chunks(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
-    search_mock = Mock(return_value=[])
 
+    search_mock = Mock(return_value=[])
     monkeypatch.setattr(rag_service, "search_chunks", search_mock)
 
     answer, sources = rag_service.answer_question("What is Python?")
@@ -52,15 +68,9 @@ def test_successful_answer_generation(monkeypatch):
     search_mock = Mock(return_value=[sample_match()])
     monkeypatch.setattr(rag_service, "search_chunks", search_mock)
 
-    fake_client = Mock()
-    fake_client.models.generate_content.return_value = SimpleNamespace(
-        text="Python is a programming language."
-    )
-
-    monkeypatch.setattr(
-        rag_service.genai,
-        "Client",
-        lambda **kwargs: fake_client,
+    fake_client = configure_fake_gemini(
+        monkeypatch,
+        "Python is a programming language.",
     )
 
     answer, sources = rag_service.answer_question(
@@ -75,7 +85,7 @@ def test_successful_answer_generation(monkeypatch):
 
     search_mock.assert_called_once_with(
         "What is Python?",
-        top_k=3,
+        top_k=9,
     )
 
     generation_call = fake_client.models.generate_content.call_args
@@ -93,19 +103,11 @@ def test_empty_gemini_response(monkeypatch):
         Mock(return_value=[sample_match()]),
     )
 
-    fake_client = Mock()
-    fake_client.models.generate_content.return_value = SimpleNamespace(
-        text=""
-    )
-
-    monkeypatch.setattr(
-        rag_service.genai,
-        "Client",
-        lambda **kwargs: fake_client,
-    )
+    configure_fake_gemini(monkeypatch, "")
 
     with pytest.raises(RuntimeError, match="empty response"):
         rag_service.answer_question("What is Python?")
+
 
 def test_irrelevant_chunks_are_rejected(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
@@ -139,23 +141,16 @@ def test_relevant_chunks_are_kept(monkeypatch):
         Mock(return_value=[relevant_match]),
     )
 
-    fake_client = Mock()
-    fake_client.models.generate_content.return_value = SimpleNamespace(
-        text="Python is a programming language."
+    configure_fake_gemini(
+        monkeypatch,
+        "Python is a programming language.",
     )
 
-    monkeypatch.setattr(
-        rag_service.genai,
-        "Client",
-        lambda **kwargs: fake_client,
-    )
-
-    answer, sources = rag_service.answer_question(
-        "What is Python?"
-    )
+    answer, sources = rag_service.answer_question("What is Python?")
 
     assert answer == "Python is a programming language."
     assert len(sources) == 1
+
 
 def test_empty_question_is_rejected(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
@@ -206,3 +201,88 @@ def test_irrelevant_chunks_never_reach_gemini(monkeypatch):
     assert sources == []
 
     fake_client.models.generate_content.assert_not_called()
+
+
+def test_candidate_pool_is_larger_than_final_result(monkeypatch):
+    monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
+
+    search_mock = Mock(return_value=[sample_match()])
+    monkeypatch.setattr(rag_service, "search_chunks", search_mock)
+
+    configure_fake_gemini(
+        monkeypatch,
+        "Python is a programming language.",
+    )
+
+    rag_service.answer_question("What is Python?", top_k=3)
+
+    search_mock.assert_called_once_with(
+        "What is Python?",
+        top_k=9,
+    )
+
+
+def test_duplicate_chunks_are_not_selected_twice(monkeypatch):
+    first = sample_match()
+
+    duplicate = sample_match()
+    duplicate["metadata"] = {
+        "filename": "another_file.txt",
+        "page": 2,
+    }
+
+    monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
+
+    monkeypatch.setattr(
+        rag_service,
+        "search_chunks",
+        Mock(return_value=[first, duplicate]),
+    )
+
+    configure_fake_gemini(
+        monkeypatch,
+        "Python is a programming language.",
+    )
+
+    answer, sources = rag_service.answer_question(
+        "What is Python?",
+        top_k=2,
+    )
+
+    assert answer == "Python is a programming language."
+    assert len(sources) == 1
+
+
+def test_distinct_chunks_are_preserved(monkeypatch):
+    first = sample_match()
+
+    second = {
+        "text": "Machine learning allows computers to learn from data.",
+        "metadata": {
+            "filename": "machine_learning.txt",
+            "page": 2,
+        },
+        "distance": 0.20,
+    }
+
+    monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
+
+    monkeypatch.setattr(
+        rag_service,
+        "search_chunks",
+        Mock(return_value=[first, second]),
+    )
+
+    configure_fake_gemini(
+        monkeypatch,
+        "The documents discuss Python and machine learning.",
+    )
+
+    answer, sources = rag_service.answer_question(
+        "Explain these topics.",
+        top_k=2,
+    )
+
+    assert len(sources) == 2
+    assert sources[0]["filename"] == "python_guide.txt"
+    assert sources[1]["filename"] == "machine_learning.txt"
