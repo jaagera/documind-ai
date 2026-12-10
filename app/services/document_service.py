@@ -1,5 +1,6 @@
 
 import json
+import logging
 import uuid
 from pathlib import Path
 
@@ -15,19 +16,33 @@ from app.core.config import (
 from app.rag.chunker import split_text
 from app.rag.vector_store import add_chunks
 
+
+logger = logging.getLogger(__name__)
+
 MANIFEST_PATH = STORAGE_DIR / "documents.json"
 ALLOWED_EXTENSIONS = {".txt", ".pdf"}
 
+
+# --------------------------------------------------
+# DOCUMENT MANIFEST
+# --------------------------------------------------
 
 def _read_manifest() -> list[dict]:
     if not MANIFEST_PATH.exists():
         return []
 
     try:
-        return json.loads(
+        documents = json.loads(
             MANIFEST_PATH.read_text(encoding="utf-8")
         )
-    except (json.JSONDecodeError, OSError):
+
+        if not isinstance(documents, list):
+            raise ValueError("Invalid document manifest format.")
+
+        return documents
+
+    except (json.JSONDecodeError, OSError, ValueError):
+        logger.exception("Failed to read document manifest.")
         return []
 
 
@@ -44,11 +59,29 @@ def _write_manifest(documents: list[dict]) -> None:
     )
 
 
-def _extract_pages(path: Path) -> list[tuple[int | None, str]]:
-    if path.suffix.lower() == ".txt":
+# --------------------------------------------------
+# DOCUMENT TEXT EXTRACTION
+# --------------------------------------------------
+
+def _extract_pages(
+    path: Path,
+) -> list[tuple[int | None, str]]:
+    """
+    Extract text from TXT and PDF documents.
+
+    TXT documents use None as their page number.
+    PDF pages are numbered starting from 1.
+    """
+
+    suffix = path.suffix.lower()
+
+    if suffix == ".txt":
         return [
             (None, path.read_text(encoding="utf-8"))
         ]
+
+    if suffix != ".pdf":
+        raise ValueError("Only PDF and TXT files are supported.")
 
     reader = PdfReader(str(path))
 
@@ -61,107 +94,222 @@ def _extract_pages(path: Path) -> list[tuple[int | None, str]]:
     ]
 
 
-def ingest_file(filename: str, content: bytes) -> dict:
-    suffix = Path(filename).suffix.lower()
+# --------------------------------------------------
+# DOCUMENT INGESTION
+# --------------------------------------------------
+
+def ingest_file(
+    filename: str,
+    file_type: str | bytes,
+    file_content: bytes | None = None,
+) -> dict:
+    """
+    Save, process and index an uploaded document.
+
+    Supports both call styles:
+
+        ingest_file(filename, file_content)
+        ingest_file(filename, file_type, file_content)
+    """
+
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("Filename cannot be empty.")
+
+    # Normalize Windows and Unix path separators.
+    safe_name = Path(
+        filename.replace("\\", "/")
+    ).name
+
+    if not safe_name:
+        raise ValueError("Invalid filename.")
+
+    # Support the original two-argument interface.
+    if isinstance(file_type, bytes) and file_content is None:
+        file_content = file_type
+        file_type = Path(safe_name).suffix.lower().lstrip(".")
+
+    if not isinstance(file_type, str):
+        raise ValueError("File type must be a string.")
+
+    file_type = file_type.lower().lstrip(".")
+
+    if file_type not in {"pdf", "txt"}:
+        raise ValueError("Only PDF and TXT files are supported.")
+
+    suffix = Path(safe_name).suffix.lower()
 
     if suffix not in ALLOWED_EXTENSIONS:
+        raise ValueError("Only PDF and TXT files are supported.")
+
+    if suffix != f".{file_type}":
         raise ValueError(
-            "Only PDF and TXT files are supported."
+            "Filename extension does not match file type."
         )
 
-    if not content:
+    if not isinstance(file_content, bytes):
+        raise ValueError("File content must be bytes.")
+
+    if not file_content:
         raise ValueError("The uploaded file is empty.")
 
-    if len(content) > MAX_UPLOAD_SIZE:
-        raise ValueError(
-            f"File exceeds the "
-            f"{MAX_UPLOAD_SIZE // (1024 * 1024)} MB limit."
-        )
+    if len(file_content) > MAX_UPLOAD_SIZE:
+        raise ValueError("File exceeds the maximum upload size.")
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
     document_id = str(uuid.uuid4())
-    safe_name = Path(filename).name
-    stored_path = UPLOAD_DIR / f"{document_id}{suffix}"
 
-    stored_path.write_bytes(content)
+    stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
+
+    original_documents = _read_manifest()
+    manifest_update_attempted = False
 
     try:
+        # Save uploaded document.
+        stored_path.write_bytes(file_content)
+
+        # Extract document text.
         pages = _extract_pages(stored_path)
 
-        chunk_texts: list[str] = []
-        metadatas: list[dict] = []
-        chunk_ids: list[str] = []
+        if not pages or not any(
+            page_text.strip()
+            for _, page_text in pages
+        ):
+            raise ValueError(
+                "No readable text found in the uploaded document."
+            )
 
+        texts = []
+        metadatas = []
+        ids = []
+
+        # Split document into chunks.
         for page_number, page_text in pages:
-            chunks = split_text(
+            if not page_text.strip():
+                continue
+
+            page_chunks = split_text(
                 page_text,
                 CHUNK_SIZE,
                 CHUNK_OVERLAP,
             )
 
-            for chunk_index, chunk in enumerate(chunks):
-                chunk_texts.append(chunk)
+            for chunk in page_chunks:
+                chunk_index = len(texts)
+
+                texts.append(chunk)
+
+                ids.append(
+                    f"{document_id}_{chunk_index}"
+                )
 
                 metadatas.append({
                     "document_id": document_id,
                     "filename": safe_name,
-                    "page": page_number or 0,
+                    "page": page_number,
                     "chunk_index": chunk_index,
                 })
 
-                chunk_ids.append(
-                    f"{document_id}-{page_number or 0}-{chunk_index}"
-                )
-
-        if not chunk_texts:
+        if not texts:
             raise ValueError(
-                "No readable text was found. "
-                "If this is a scanned PDF, OCR is not included yet."
+                "No readable text found in the uploaded document."
             )
 
+        # Store embeddings and metadata.
         add_chunks(
-            chunk_texts,
+            texts,
             metadatas,
-            chunk_ids,
+            ids,
         )
 
         document = {
             "id": document_id,
             "filename": safe_name,
-            "file_type": suffix.lstrip("."),
+            "file_type": file_type,
             "pages": len(pages),
-            "chunks": len(chunk_texts),
+            "chunks": len(texts),
         }
 
-        documents = _read_manifest()
-        documents.append(document)
+        # Add the document to the manifest.
+        updated_documents = [
+            *original_documents,
+            document,
+        ]
 
-        _write_manifest(documents)
+        manifest_update_attempted = True
+        _write_manifest(updated_documents)
 
-        return document
-
-    
     except Exception:
+        logger.exception(
+            "Document ingestion failed for %s",
+            document_id,
+        )
+
+        # Restore the original manifest if its update was attempted.
+        if manifest_update_attempted:
+            try:
+                _write_manifest(original_documents)
+
+            except Exception:
+                logger.exception(
+                    "Failed to restore manifest after ingestion "
+                    "failure for document %s",
+                    document_id,
+                )
+
+        # Remove any partially stored vector chunks.
         try:
             from app.rag.vector_store import delete_document_chunks
 
             delete_document_chunks(document_id)
 
         except Exception:
-            pass
+            logger.exception(
+                "Failed to clean up vector chunks for document %s",
+                document_id,
+            )
 
-        finally:
+        # Remove the uploaded file.
+        try:
             stored_path.unlink(missing_ok=True)
+
+        except Exception:
+            logger.exception(
+                "Failed to remove uploaded file for document %s",
+                document_id,
+            )
 
         raise
 
+    logger.info(
+        "Successfully ingested document %s",
+        document_id,
+    )
+
+    return document
+
+
+# --------------------------------------------------
+# LIST DOCUMENTS
+# --------------------------------------------------
 
 def list_documents() -> list[dict]:
     return _read_manifest()
 
 
+# --------------------------------------------------
+# DELETE DOCUMENTS WITH RECOVERY
+# --------------------------------------------------
+
 def remove_document(document_id: str) -> bool:
+    """
+    Remove a document and its vector chunks.
+
+    Preserves the original file, manifest and vector chunks
+    so that recovery can be attempted if deletion fails.
+    """
+
     documents = _read_manifest()
 
     target = next(
@@ -201,33 +349,64 @@ def remove_document(document_id: str) -> bool:
         if doc["id"] != document_id
     ]
 
-    # Update the manifest before destructive operations.
-    # If this fails, the file and vectors remain untouched.
+    # Write manifest first.
+    # If this fails, no destructive operation has happened.
     _write_manifest(updated_documents)
 
     try:
-        # Remove the uploaded file.
+        # Remove uploaded file.
         stored_path.unlink(missing_ok=True)
 
-        # Remove the document's vector chunks.
+        # Remove vector chunks.
         delete_document_chunks(document_id)
 
     except Exception:
-        # Restore the uploaded file if it existed before deletion.
-        if (
-            original_file is not None
-            and not stored_path.exists()
-        ):
-            stored_path.write_bytes(original_file)
+        logger.exception(
+            "Document deletion failed for %s. "
+            "Attempting recovery.",
+            document_id,
+        )
+
+        # Restore the original uploaded file.
+        try:
+            if (
+                original_file is not None
+                and not stored_path.exists()
+            ):
+                stored_path.write_bytes(original_file)
+
+        except Exception:
+            logger.exception(
+                "Failed to restore uploaded file for %s",
+                document_id,
+            )
 
         # Restore the original manifest.
-        _write_manifest(documents)
+        try:
+            _write_manifest(documents)
 
-        # Restore the original vector chunks.
-        restore_document_chunks(original_chunks)
+        except Exception:
+            logger.exception(
+                "Failed to restore manifest for %s",
+                document_id,
+            )
 
-        # Preserve the original exception.
+        # Restore original vector chunks.
+        try:
+            restore_document_chunks(original_chunks)
+
+        except Exception:
+            logger.exception(
+                "Failed to restore vector chunks for %s",
+                document_id,
+            )
+
+        # Preserve the original deletion exception.
         raise
 
-    return True
+    logger.info(
+        "Successfully removed document %s",
+        document_id,
+    )
 
+    return True
