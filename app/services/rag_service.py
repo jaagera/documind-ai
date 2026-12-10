@@ -10,6 +10,10 @@ from app.rag.vector_store import search_chunks
 # Lower distances indicate more relevant matches.
 MAX_RETRIEVAL_DISTANCE = 0.75
 
+# Retrieve three times the requested number of chunks.
+# This gives us more candidates to filter and deduplicate.
+CANDIDATE_MULTIPLIER = 3
+
 
 SYSTEM_PROMPT = """
 You are DocuMind AI, an intelligent document question-answering assistant.
@@ -28,6 +32,13 @@ Rules:
 def answer_question(question: str, top_k: int = None):
     """
     Retrieve relevant document chunks and generate an answer using Gemini.
+
+    Retrieval process:
+    1. Retrieve a larger candidate pool.
+    2. Reject irrelevant chunks.
+    3. Remove duplicate chunks.
+    4. Keep no more than the requested number of chunks.
+    5. Generate an answer using the selected context.
 
     Returns:
         tuple: (answer, sources)
@@ -50,14 +61,16 @@ def answer_question(question: str, top_k: int = None):
     ):
         raise ValueError("top_k must be a positive integer.")
 
-    # Retrieve document chunks.
+    # Step 1: Retrieve a larger candidate pool.
+    candidate_limit = retrieval_limit * CANDIDATE_MULTIPLIER
+
     matches = search_chunks(
         question,
-        top_k=retrieval_limit,
+        top_k=candidate_limit,
     )
 
-    # Keep only chunks with a known, acceptable distance.
-    matches = [
+    # Step 2: Reject chunks without a known, acceptable distance.
+    relevant_matches = [
         match
         for match in matches
         if (
@@ -67,7 +80,35 @@ def answer_question(question: str, top_k: int = None):
     ]
 
     # Stop if no relevant document chunks were found.
-    if not matches:
+    if not relevant_matches:
+        return (
+            "I couldn't find relevant information in your uploaded documents.",
+            [],
+        )
+
+    # Step 3: Remove duplicate chunks.
+    # Normalize whitespace and letter case before comparing text.
+    unique_matches = []
+    seen_chunks = set()
+
+    for match in relevant_matches:
+        text = match.get("text", "")
+
+        normalized_text = " ".join(text.split()).casefold()
+
+        if not normalized_text:
+            continue
+
+        if normalized_text in seen_chunks:
+            continue
+
+        seen_chunks.add(normalized_text)
+        unique_matches.append(match)
+
+    # Step 4: Keep no more than the requested number of chunks.
+    selected_matches = unique_matches[:retrieval_limit]
+
+    if not selected_matches:
         return (
             "I couldn't find relevant information in your uploaded documents.",
             [],
@@ -76,8 +117,8 @@ def answer_question(question: str, top_k: int = None):
     context_parts = []
     sources = []
 
-    # Prepare document context and source references.
-    for index, match in enumerate(matches, start=1):
+    # Step 5: Prepare document context and source references.
+    for index, match in enumerate(selected_matches, start=1):
         metadata = match["metadata"]
         page = metadata.get("page") or None
 
@@ -121,4 +162,3 @@ def answer_question(question: str, top_k: int = None):
         )
 
     return answer, sources
-
