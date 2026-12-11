@@ -244,3 +244,398 @@ def test_add_chunks_handles_empty_list(monkeypatch):
     vector_store.add_chunks([], [], [])
 
     assert collection.last_add is None
+
+# --------------------------------------------------
+# HYBRID RETRIEVAL TESTS
+# --------------------------------------------------
+
+def test_tokenize_normalizes_text():
+    result = vector_store.tokenize(
+        "RAG combines AI, Python 3.12, and FASTAPI!"
+    )
+
+    assert result == [
+        "rag",
+        "combines",
+        "ai",
+        "python",
+        "3",
+        "12",
+        "and",
+        "fastapi",
+    ]
+
+
+def test_tokenize_handles_non_string_input():
+    assert vector_store.tokenize(None) == []
+    assert vector_store.tokenize(123) == []
+
+
+def test_tokenize_handles_empty_text():
+    assert vector_store.tokenize("") == []
+
+
+def test_search_keyword_chunks_returns_matching_documents(
+    monkeypatch,
+):
+    collection = setup_vector_store(
+        monkeypatch,
+        {
+            "ids": ["chunk-1", "chunk-2", "chunk-3"],
+            "documents": [
+                "Python is used for AI engineering.",
+                "JavaScript is used for frontend development.",
+                "Python supports machine learning.",
+            ],
+            "metadatas": [
+                {"filename": "python.txt"},
+                {"filename": "javascript.txt"},
+                {"filename": "ml.txt"},
+            ],
+        },
+    )
+
+    results = vector_store.search_keyword_chunks(
+        "Python AI",
+        top_k=3,
+    )
+
+    assert len(results) == 2
+    assert {item["id"] for item in results} == {
+        "chunk-1",
+        "chunk-3",
+    }
+
+    for item in results:
+        assert item["distance"] is None
+        assert isinstance(item["keyword_score"], float)
+        assert "metadata" in item
+
+    assert collection.last_get["include"] == [
+        "documents",
+        "metadatas",
+    ]
+
+
+def test_search_keyword_chunks_returns_empty_for_empty_collection(
+    monkeypatch,
+):
+    setup_vector_store(
+        monkeypatch,
+        {
+            "ids": [],
+            "documents": [],
+            "metadatas": [],
+        },
+    )
+
+    assert vector_store.search_keyword_chunks(
+        "Python"
+    ) == []
+
+
+def test_search_keyword_chunks_returns_empty_for_unmatched_query(
+    monkeypatch,
+):
+    setup_vector_store(
+        monkeypatch,
+        {
+            "ids": ["chunk-1"],
+            "documents": ["Python is useful for AI."],
+            "metadatas": [{}],
+        },
+    )
+
+    results = vector_store.search_keyword_chunks(
+        "unrelateddatabase"
+    )
+
+    assert results == []
+
+
+@pytest.mark.parametrize(
+    "question, top_k",
+    [
+        ("", 4),
+        ("   ", 4),
+        ("Python", 0),
+        ("Python", -1),
+        ("Python", 1.5),
+        ("Python", True),
+    ],
+)
+def test_search_keyword_chunks_rejects_invalid_arguments(
+    monkeypatch,
+    question,
+    top_k,
+):
+    setup_vector_store(monkeypatch)
+
+    with pytest.raises(ValueError):
+        vector_store.search_keyword_chunks(
+            question,
+            top_k=top_k,
+        )
+
+
+def test_search_keyword_chunks_rejects_incomplete_data(
+    monkeypatch,
+):
+    setup_vector_store(
+        monkeypatch,
+        {
+            "ids": ["chunk-1", "chunk-2"],
+            "documents": ["Python AI"],
+            "metadatas": [{}],
+        },
+    )
+
+    with pytest.raises(ValueError, match="incomplete"):
+        vector_store.search_keyword_chunks("Python")
+
+
+def test_reciprocal_rank_fusion_combines_rankings():
+    dense_results = [
+        {
+            "id": "chunk-1",
+            "text": "Python AI",
+            "metadata": {},
+            "distance": 0.2,
+        },
+        {
+            "id": "chunk-2",
+            "text": "Machine learning",
+            "metadata": {},
+            "distance": 0.3,
+        },
+    ]
+
+    keyword_results = [
+        {
+            "id": "chunk-2",
+            "text": "Machine learning",
+            "metadata": {},
+            "distance": None,
+            "keyword_score": 2.5,
+        },
+        {
+            "id": "chunk-3",
+            "text": "Python engineering",
+            "metadata": {},
+            "distance": None,
+            "keyword_score": 1.5,
+        },
+    ]
+
+    results = vector_store.reciprocal_rank_fusion(
+        [dense_results, keyword_results]
+    )
+
+    assert len(results) == 3
+
+    # chunk-2 appears in both rankings, so it should
+    # receive a score from both retrieval methods.
+    chunk_2 = next(
+        item for item in results
+        if item["id"] == "chunk-2"
+    )
+
+    assert chunk_2["retrieval_methods"] == [
+        "dense",
+        "keyword",
+    ]
+
+    assert chunk_2["distance"] == 0.3
+    assert chunk_2["hybrid_score"] == pytest.approx(
+        (1 / 62) + (1 / 61)
+    )
+
+
+def test_reciprocal_rank_fusion_preserves_dense_distance():
+    results = vector_store.reciprocal_rank_fusion(
+        [
+            [
+                {
+                    "id": "chunk-1",
+                    "text": "Python AI",
+                    "metadata": {},
+                    "distance": 0.25,
+                }
+            ],
+            [
+                {
+                    "id": "chunk-1",
+                    "text": "Python AI",
+                    "metadata": {},
+                    "distance": None,
+                    "keyword_score": 1.5,
+                }
+            ],
+        ]
+    )
+
+    assert len(results) == 1
+    assert results[0]["distance"] == 0.25
+
+
+def test_reciprocal_rank_fusion_sorts_by_hybrid_score():
+    results = vector_store.reciprocal_rank_fusion(
+        [
+            [
+                {"id": "chunk-1", "text": "First", "metadata": {}},
+                {"id": "chunk-2", "text": "Second", "metadata": {}},
+            ],
+            [
+                {"id": "chunk-2", "text": "Second", "metadata": {}},
+                {"id": "chunk-1", "text": "First", "metadata": {}},
+            ],
+        ]
+    )
+
+    # Both chunks occur at the same ranks across the
+    # two lists, so their scores should be equal.
+    assert results[0]["hybrid_score"] == pytest.approx(
+        results[1]["hybrid_score"]
+    )
+
+
+def test_reciprocal_rank_fusion_handles_missing_ids():
+    results = vector_store.reciprocal_rank_fusion(
+        [
+            [
+                {
+                    "text": "Same text",
+                    "metadata": {"filename": "a.txt"},
+                    "distance": 0.2,
+                }
+            ],
+            [
+                {
+                    "text": "Same text",
+                    "metadata": {"filename": "a.txt"},
+                    "distance": None,
+                    "keyword_score": 1.0,
+                }
+            ],
+        ]
+    )
+
+    assert len(results) == 1
+    assert set(results[0]["retrieval_methods"]) == {
+        "dense",
+        "keyword",
+    }
+
+
+@pytest.mark.parametrize("invalid_k", [0, -1, 1.5, True])
+def test_reciprocal_rank_fusion_rejects_invalid_k(
+    invalid_k,
+):
+    with pytest.raises(ValueError, match="k must"):
+        vector_store.reciprocal_rank_fusion(
+            [],
+            k=invalid_k,
+        )
+
+
+def test_search_hybrid_chunks_combines_both_retrievers(
+    monkeypatch,
+):
+    calls = {}
+
+    def fake_dense_search(question, top_k):
+        calls["dense"] = (question, top_k)
+        return [
+            {
+                "id": "chunk-1",
+                "text": "Python AI",
+                "metadata": {},
+                "distance": 0.2,
+            }
+        ]
+
+    def fake_keyword_search(question, top_k):
+        calls["keyword"] = (question, top_k)
+        return [
+            {
+                "id": "chunk-2",
+                "text": "Python engineering",
+                "metadata": {},
+                "distance": None,
+                "keyword_score": 1.5,
+            }
+        ]
+
+    monkeypatch.setattr(
+        vector_store,
+        "search_chunks",
+        fake_dense_search,
+    )
+
+    monkeypatch.setattr(
+        vector_store,
+        "search_keyword_chunks",
+        fake_keyword_search,
+    )
+
+    results = vector_store.search_hybrid_chunks(
+        "Python",
+        top_k=3,
+    )
+
+    assert calls["dense"] == ("Python", 9)
+    assert calls["keyword"] == ("Python", 9)
+    assert len(results) == 2
+
+
+def test_search_hybrid_chunks_limits_final_results(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        vector_store,
+        "search_chunks",
+        lambda question, top_k: [
+            {
+                "id": f"dense-{index}",
+                "text": f"Dense result {index}",
+                "metadata": {},
+                "distance": 0.2,
+            }
+            for index in range(top_k)
+        ],
+    )
+
+    monkeypatch.setattr(
+        vector_store,
+        "search_keyword_chunks",
+        lambda question, top_k: [],
+    )
+
+    results = vector_store.search_hybrid_chunks(
+        "Python",
+        top_k=2,
+    )
+
+    assert len(results) == 2
+
+
+@pytest.mark.parametrize(
+    "question, top_k",
+    [
+        ("", 4),
+        ("   ", 4),
+        ("Python", 0),
+        ("Python", -1),
+        ("Python", 1.5),
+        ("Python", True),
+    ],
+)
+def test_search_hybrid_chunks_rejects_invalid_arguments(
+    question,
+    top_k,
+):
+    with pytest.raises(ValueError):
+        vector_store.search_hybrid_chunks(
+            question,
+            top_k=top_k,
+        )

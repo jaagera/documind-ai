@@ -8,3 +8,4 @@ sentence-transformers
 pytest
 google-genai
 python-dotenv
+rank-bm25==0.2.2
