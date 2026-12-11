@@ -204,12 +204,16 @@ def ingest_file(
                     f"{document_id}_{chunk_index}"
                 )
 
-                metadatas.append({
+                metadata = {
                     "document_id": document_id,
                     "filename": safe_name,
-                    "page": page_number,
                     "chunk_index": chunk_index,
-                })
+                }
+
+                if page_number is not None:
+                    metadata["page"] = page_number
+
+                metadatas.append(metadata)
 
         if not texts:
             raise ValueError(
@@ -410,3 +414,4 @@ def remove_document(document_id: str) -> bool:
     )
 
     return True
+
