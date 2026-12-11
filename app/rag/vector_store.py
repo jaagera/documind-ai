@@ -1,15 +1,16 @@
 
+import re
+
 import chromadb
+from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
 from app.core.config import CHROMA_DIR, EMBEDDING_MODEL
 
 
 # --------------------------------------------------
-# CHROMA DATABASE INITIALIZATION
+# INITIALIZE VECTOR DATABASE
 # --------------------------------------------------
-
-CHROMA_DIR.mkdir(parents=True, exist_ok=True)
 
 _client = chromadb.PersistentClient(
     path=str(CHROMA_DIR)
@@ -24,87 +25,11 @@ _embedder = SentenceTransformer(EMBEDDING_MODEL)
 
 
 # --------------------------------------------------
-# ADD DOCUMENT CHUNKS
+# VALIDATION AND HELPERS
 # --------------------------------------------------
 
-def add_chunks(
-    chunks: list[dict] | list[str],
-    metadatas: list[dict] | None = None,
-    ids: list[str] | None = None,
-) -> None:
-    """
-    Add document chunks to ChromaDB.
-
-    Supports dictionary chunks or separate lists.
-    """
-
-    if not chunks:
-        return
-
-    if isinstance(chunks[0], dict):
-
-        if metadatas is not None or ids is not None:
-            raise ValueError(
-                "Do not provide separate metadata or IDs "
-                "when using dictionary chunks."
-            )
-
-        for chunk in chunks:
-            if not isinstance(chunk, dict):
-                raise ValueError(
-                    "All chunks must use the same format."
-                )
-
-            if not {"id", "text", "metadata"}.issubset(chunk):
-                raise ValueError(
-                    "Chunk is missing required fields."
-                )
-
-        ids = [chunk["id"] for chunk in chunks]
-        documents = [chunk["text"] for chunk in chunks]
-        metadatas = [chunk["metadata"] for chunk in chunks]
-
-    else:
-        documents = chunks
-
-        if metadatas is None or ids is None:
-            raise ValueError(
-                "Metadatas and IDs are required."
-            )
-
-    if not (
-        len(documents) == len(metadatas) == len(ids)
-    ):
-        raise ValueError(
-            "Chunks, metadatas and IDs must have equal lengths."
-        )
-
-    vectors = _embedder.encode(
-        documents,
-        normalize_embeddings=True,
-    ).tolist()
-
-    _collection.add(
-        ids=ids,
-        documents=documents,
-        metadatas=metadatas,
-        embeddings=vectors,
-    )
-
-
-# --------------------------------------------------
-# SEARCH DOCUMENT CHUNKS
-# --------------------------------------------------
-
-def search_chunks(
-    question: str,
-    top_k: int = 4,
-) -> list[dict]:
-    """
-    Search for relevant document chunks using embeddings.
-    """
-
-    if not question or not question.strip():
+def validate_search(question: str, top_k: int) -> None:
+    if not isinstance(question, str) or not question.strip():
         raise ValueError("Question cannot be empty.")
 
     if (
@@ -112,17 +37,194 @@ def search_chunks(
         or isinstance(top_k, bool)
         or top_k < 1
     ):
+        raise ValueError("top_k must be a positive integer.")
+
+
+def _as_list(value):
+    """Convert NumPy-like values into ordinary Python lists."""
+    if value is None:
+        return None
+
+    if hasattr(value, "tolist"):
+        return value.tolist()
+
+    return list(value)
+
+
+def _sort_value(value):
+    """Produce a consistent sort key for page and chunk indexes."""
+    try:
+        return (0, float(value))
+    except (TypeError, ValueError):
+        return (1, str(value))
+
+
+# --------------------------------------------------
+# TEXT TOKENIZATION
+# --------------------------------------------------
+
+def tokenize(text: str) -> list[str]:
+    if not isinstance(text, str):
+        return []
+
+    return re.findall(r"\w+", text.lower())
+
+
+# --------------------------------------------------
+# ADD DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def add_chunks(
+    texts: list[str],
+    metadatas: list[dict],
+    ids: list[str],
+) -> None:
+    if not texts:
+        return
+
+    if not (
+        len(texts) == len(metadatas) == len(ids)
+    ):
         raise ValueError(
-            "top_k must be a positive integer."
+            "Texts, metadata, and IDs must have equal lengths."
         )
 
-    vector = _embedder.encode(
-        [question],
-        normalize_embeddings=True,
-    ).tolist()
+    embeddings = _as_list(
+        _embedder.encode(
+            texts,
+            normalize_embeddings=True,
+        )
+    )
+
+    _collection.add(
+        ids=ids,
+        documents=texts,
+        embeddings=embeddings,
+        metadatas=metadatas,
+    )
+
+
+# --------------------------------------------------
+# DELETE DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def delete_document_chunks(document_id: str) -> None:
+    if not isinstance(document_id, str) or not document_id.strip():
+        raise ValueError("Document ID must be a non-empty string.")
+
+    _collection.delete(
+        where={"document_id": document_id}
+    )
+
+
+# --------------------------------------------------
+# GET DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def get_document_chunks(document_id: str) -> list[dict]:
+    if not isinstance(document_id, str) or not document_id.strip():
+        raise ValueError("Document ID must be a non-empty string.")
+
+    result = _collection.get(
+        where={"document_id": document_id},
+        include=[
+            "documents",
+            "metadatas",
+            "embeddings",
+        ],
+    )
+
+    ids = result.get("ids") or []
+
+    if not ids:
+        return []
+
+    documents = result.get("documents")
+    metadatas = result.get("metadatas")
+    embeddings = result.get("embeddings")
+
+    if embeddings is None:
+        raise ValueError(
+            "Document chunks are missing embeddings."
+        )
+
+    embeddings = _as_list(embeddings)
+
+    if not (
+        len(ids)
+        == len(documents or [])
+        == len(metadatas or [])
+        == len(embeddings)
+    ):
+        raise ValueError(
+            "Document chunk data is incomplete."
+        )
+
+    chunks = []
+
+    for index, chunk_id in enumerate(ids):
+        chunks.append({
+            "id": chunk_id,
+            "text": documents[index],
+            "metadata": metadatas[index] or {},
+            "embedding": embeddings[index],
+        })
+
+    chunks.sort(
+        key=lambda chunk: (
+            _sort_value(chunk["metadata"].get("page", 0)),
+            _sort_value(chunk["metadata"].get("chunk_index", 0)),
+        )
+    )
+
+    return chunks
+
+
+# --------------------------------------------------
+# RESTORE DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def restore_document_chunks(chunks: list[dict]) -> None:
+    if not chunks:
+        return
+
+    ids = [chunk["id"] for chunk in chunks]
+    documents = [chunk["text"] for chunk in chunks]
+    metadatas = [chunk["metadata"] for chunk in chunks]
+    embeddings = [chunk.get("embedding") for chunk in chunks]
+
+    if any(embedding is None for embedding in embeddings):
+        raise ValueError(
+            "Cannot restore chunks without their embeddings."
+        )
+
+    _collection.upsert(
+        ids=ids,
+        documents=documents,
+        metadatas=metadatas,
+        embeddings=embeddings,
+    )
+
+
+# --------------------------------------------------
+# DENSE SEMANTIC SEARCH
+# --------------------------------------------------
+
+def search_chunks(
+    question: str,
+    top_k: int = 4,
+) -> list[dict]:
+    validate_search(question, top_k)
+
+    question_embedding = _as_list(
+        _embedder.encode(
+            [question],
+            normalize_embeddings=True,
+        )
+    )
 
     result = _collection.query(
-        query_embeddings=vector,
+        query_embeddings=question_embedding,
         n_results=top_k,
         include=[
             "documents",
@@ -131,18 +233,34 @@ def search_chunks(
         ],
     )
 
-    documents = result.get("documents", [[]])[0]
-    metadatas = result.get("metadatas", [[]])[0]
-    distances = result.get("distances", [[]])[0]
+    ids = (result.get("ids") or [[]])[0]
+    documents = (result.get("documents") or [[]])[0]
+    metadatas = (result.get("metadatas") or [[]])[0]
+    distances = (result.get("distances") or [[]])[0]
 
     matches = []
 
-    for document, metadata, distance in zip(
-        documents,
-        metadatas,
-        distances,
-    ):
+    for index, document in enumerate(documents):
+        metadata = (
+            metadatas[index]
+            if index < len(metadatas)
+            else None
+        )
+
+        distance = (
+            distances[index]
+            if index < len(distances)
+            else None
+        )
+
+        chunk_id = (
+            ids[index]
+            if index < len(ids)
+            else None
+        )
+
         matches.append({
+            "id": chunk_id,
             "text": document,
             "metadata": metadata or {},
             "distance": (
@@ -156,211 +274,183 @@ def search_chunks(
 
 
 # --------------------------------------------------
-# DELETE DOCUMENT CHUNKS
+# BM25 KEYWORD SEARCH
 # --------------------------------------------------
 
-def delete_document_chunks(document_id: str) -> None:
-    """
-    Delete all vector chunks belonging to a document.
-    """
-
-    if (
-        not isinstance(document_id, str)
-        or not document_id.strip()
-    ):
-        raise ValueError("Document ID cannot be empty.")
-
-    _collection.delete(
-        where={"document_id": document_id}
-    )
-
-
-# --------------------------------------------------
-# COUNT STORED CHUNKS
-# --------------------------------------------------
-
-def count_chunks() -> int:
-    """
-    Return the total number of stored document chunks.
-    """
-
-    return _collection.count()
-
-
-# --------------------------------------------------
-# GET DOCUMENT CHUNKS
-# --------------------------------------------------
-
-def get_document_chunks(
-    document_id: str,
+def search_keyword_chunks(
+    question: str,
+    top_k: int = 4,
 ) -> list[dict]:
-    """
-    Retrieve all chunks belonging to a document.
-
-    Preserve original IDs, text, metadata and embeddings
-    for reliable deletion recovery.
-    """
-
-    if (
-        not isinstance(document_id, str)
-        or not document_id.strip()
-    ):
-        raise ValueError("Document ID cannot be empty.")
+    validate_search(question, top_k)
 
     result = _collection.get(
-        where={"document_id": document_id},
         include=[
             "documents",
             "metadatas",
-            "embeddings",
         ],
     )
 
     ids = result.get("ids") or []
     documents = result.get("documents") or []
     metadatas = result.get("metadatas") or []
-    embeddings = result.get("embeddings")
 
     if not ids:
         return []
 
-    if embeddings is None:
-        raise ValueError(
-            "Document chunks are missing embeddings."
-        )
-
     if not (
-        len(ids)
-        == len(documents)
-        == len(metadatas)
-        == len(embeddings)
+        len(ids) == len(documents) == len(metadatas)
     ):
         raise ValueError(
-            "Document chunk data is incomplete."
+            "Keyword search data is incomplete."
         )
 
-    matches = []
+    tokenized_documents = [
+        tokenize(document or "")
+        for document in documents
+    ]
 
-    for chunk_id, document, metadata, embedding in zip(
-        ids,
-        documents,
-        metadatas,
-        embeddings,
-    ):
-        if (
-            document is None
-            or metadata is None
-            or embedding is None
-        ):
-            raise ValueError(
-                "Document chunk data is incomplete."
-            )
+    query_tokens = tokenize(question)
 
-        if hasattr(embedding, "tolist"):
-            embedding = embedding.tolist()
-        else:
-            embedding = list(embedding)
+    if not query_tokens or not any(tokenized_documents):
+        return []
 
-        matches.append({
-            "id": chunk_id,
-            "text": document,
-            "metadata": metadata,
-            "embedding": embedding,
+    bm25 = BM25Okapi(tokenized_documents)
+    scores = bm25.get_scores(query_tokens)
+
+    query_token_set = set(query_tokens)
+    candidates = []
+
+    for index, tokens in enumerate(tokenized_documents):
+        if not query_token_set.intersection(tokens):
+            continue
+
+        candidates.append({
+            "id": ids[index],
+            "text": documents[index],
+            "metadata": metadatas[index] or {},
             "distance": None,
+            "keyword_score": float(scores[index]),
         })
 
-    # Preserve document order.
-    matches.sort(
-        key=lambda match: (
-            match["metadata"].get("page", 0),
-            match["metadata"].get("chunk_index", 0),
-        )
+    candidates.sort(
+        key=lambda item: item["keyword_score"],
+        reverse=True,
     )
 
-    return matches
+    return candidates[:top_k]
 
 
 # --------------------------------------------------
-# RESTORE DOCUMENT CHUNKS
+# RECIPROCAL RANK FUSION
 # --------------------------------------------------
 
-def restore_document_chunks(
-    chunks: list[dict],
-) -> None:
-    """
-    Restore previously deleted document chunks.
+def reciprocal_rank_fusion(
+    rankings: list[list[dict]],
+    k: int = 60,
+) -> list[dict]:
+    if (
+        not isinstance(k, int)
+        or isinstance(k, bool)
+        or k < 1
+    ):
+        raise ValueError("k must be a positive integer.")
 
-    Uses original IDs, text, metadata and embeddings.
+    fused = {}
 
-    Upsert prevents duplicate IDs during recovery.
-    """
-
-    if not isinstance(chunks, list):
-        raise ValueError(
-            "Chunks must be provided as a list."
+    for ranking_index, ranking in enumerate(rankings):
+        method = (
+            "dense"
+            if ranking_index == 0
+            else "keyword"
+            if ranking_index == 1
+            else f"retrieval_{ranking_index}"
         )
 
-    if not chunks:
-        return
+        for rank, match in enumerate(ranking, start=1):
+            chunk_id = match.get("id")
 
-    required_fields = {
-        "id",
-        "text",
-        "metadata",
-        "embedding",
-    }
+            # Use text and metadata when an ID is unavailable.
+            if chunk_id is None:
+                metadata_key = repr(
+                    sorted(
+                        (match.get("metadata") or {}).items()
+                    )
+                )
+                key = (
+                    "fallback",
+                    match.get("text", ""),
+                    metadata_key,
+                )
+            else:
+                key = ("id", chunk_id)
 
-    for chunk in chunks:
+            if key not in fused:
+                fused[key] = {
+                    "id": chunk_id,
+                    "text": match.get("text", ""),
+                    "metadata": match.get("metadata") or {},
+                    "distance": None,
+                    "retrieval_methods": [],
+                    "hybrid_score": 0.0,
+                }
 
-        if not isinstance(chunk, dict):
-            raise ValueError(
-                "Each chunk must be a dictionary."
-            )
+            item = fused[key]
 
-        if not required_fields.issubset(chunk):
-            raise ValueError(
-                "Chunk is missing required recovery data."
-            )
+            item["hybrid_score"] += 1.0 / (k + rank)
 
-        if (
-            not isinstance(chunk["id"], str)
-            or not chunk["id"].strip()
-        ):
-            raise ValueError(
-                "Chunk ID cannot be empty."
-            )
+            if method not in item["retrieval_methods"]:
+                item["retrieval_methods"].append(method)
 
-        if not isinstance(chunk["text"], str):
-            raise ValueError(
-                "Chunk text must be a string."
-            )
+            # Preserve the original semantic-search distance.
+            if (
+                method == "dense"
+                and match.get("distance") is not None
+            ):
+                item["distance"] = float(match["distance"])
 
-        if not isinstance(chunk["metadata"], dict):
-            raise ValueError(
-                "Chunk metadata must be a dictionary."
-            )
-
-        if not isinstance(chunk["embedding"], (list, tuple)):
-            raise ValueError(
-                "Chunk embedding must be a list or tuple."
-            )
-
-        if not chunk["embedding"]:
-            raise ValueError(
-                "Chunk embedding cannot be empty."
-            )
-
-    _collection.upsert(
-        ids=[
-            chunk["id"] for chunk in chunks
-        ],
-        documents=[
-            chunk["text"] for chunk in chunks
-        ],
-        metadatas=[
-            chunk["metadata"] for chunk in chunks
-        ],
-        embeddings=[
-            chunk["embedding"] for chunk in chunks
-        ],
+    return sorted(
+        fused.values(),
+        key=lambda item: item["hybrid_score"],
+        reverse=True,
     )
+
+
+# --------------------------------------------------
+# HYBRID SEARCH
+# --------------------------------------------------
+
+def search_hybrid_chunks(
+    question: str,
+    top_k: int = 4,
+) -> list[dict]:
+    validate_search(question, top_k)
+
+    candidate_limit = top_k * 3
+
+    dense_matches = search_chunks(
+        question,
+        top_k=candidate_limit,
+    )
+
+    keyword_matches = search_keyword_chunks(
+        question,
+        top_k=candidate_limit,
+    )
+
+    fused_results = reciprocal_rank_fusion(
+        [dense_matches, keyword_matches]
+    )
+
+    return fused_results[:top_k]
+
+
+# --------------------------------------------------
+# COLLECTION INFORMATION
+# --------------------------------------------------
+
+def count_chunks() -> int:
+    return _collection.count()
+
+
+def get_collection_count() -> int:
+    return count_chunks()

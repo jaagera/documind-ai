@@ -3,16 +3,10 @@ from google import genai
 from google.genai import types
 
 from app.core.config import GEMINI_API_KEY, GEMINI_MODEL, TOP_K
-from app.rag.vector_store import search_chunks
+from app.rag.vector_store import search_hybrid_chunks
 
 
-# Maximum accepted cosine distance.
-# Lower distances indicate more relevant matches.
 MAX_RETRIEVAL_DISTANCE = 0.75
-
-# Retrieve three times the requested number of chunks.
-# This gives us more candidates to filter and deduplicate.
-CANDIDATE_MULTIPLIER = 3
 
 
 SYSTEM_PROMPT = """
@@ -31,20 +25,14 @@ Rules:
 
 def answer_question(question: str, top_k: int = None):
     """
-    Retrieve relevant document chunks and generate an answer using Gemini.
-
-    Retrieval process:
-    1. Retrieve a larger candidate pool.
-    2. Reject irrelevant chunks.
-    3. Remove duplicate chunks.
-    4. Keep no more than the requested number of chunks.
-    5. Generate an answer using the selected context.
+    Retrieve relevant document chunks using hybrid search
+    and generate an answer using Gemini.
 
     Returns:
         tuple: (answer, sources)
     """
 
-    if not question or not question.strip():
+    if not isinstance(question, str) or not question.strip():
         raise ValueError("Question cannot be empty.")
 
     if not GEMINI_API_KEY:
@@ -61,51 +49,45 @@ def answer_question(question: str, top_k: int = None):
     ):
         raise ValueError("top_k must be a positive integer.")
 
-    # Step 1: Retrieve a larger candidate pool.
-    candidate_limit = retrieval_limit * CANDIDATE_MULTIPLIER
-
-    matches = search_chunks(
+    matches = search_hybrid_chunks(
         question,
-        top_k=candidate_limit,
+        top_k=retrieval_limit,
     )
 
-    # Step 2: Reject chunks without a known, acceptable distance.
     relevant_matches = [
         match
         for match in matches
         if (
-            match.get("distance") is not None
-            and match["distance"] <= MAX_RETRIEVAL_DISTANCE
+            (
+                match.get("distance") is not None
+                and match["distance"] <= MAX_RETRIEVAL_DISTANCE
+            )
+            or "keyword" in match.get("retrieval_methods", [])
         )
     ]
 
-    # Stop if no relevant document chunks were found.
     if not relevant_matches:
         return (
             "I couldn't find relevant information in your uploaded documents.",
             [],
         )
 
-    # Step 3: Remove duplicate chunks.
-    # Normalize whitespace and letter case before comparing text.
     unique_matches = []
     seen_chunks = set()
 
     for match in relevant_matches:
         text = match.get("text", "")
 
-        normalized_text = " ".join(text.split()).casefold()
+        normalized_text = " ".join(
+            text.split()
+        ).casefold()
 
-        if not normalized_text:
-            continue
-
-        if normalized_text in seen_chunks:
+        if not normalized_text or normalized_text in seen_chunks:
             continue
 
         seen_chunks.add(normalized_text)
         unique_matches.append(match)
 
-    # Step 4: Keep no more than the requested number of chunks.
     selected_matches = unique_matches[:retrieval_limit]
 
     if not selected_matches:
@@ -117,15 +99,14 @@ def answer_question(question: str, top_k: int = None):
     context_parts = []
     sources = []
 
-    # Step 5: Prepare document context and source references.
     for index, match in enumerate(selected_matches, start=1):
-        metadata = match["metadata"]
-        page = metadata.get("page") or None
+        metadata = match.get("metadata") or {}
+        page = metadata.get("page")
 
         context_parts.append(
             f"[Source {index}] File: "
             f"{metadata.get('filename', 'Unknown')}; "
-            f"Page: {page or 'Not applicable'}\n"
+            f"Page: {page if page is not None else 'Not applicable'}\n"
             f"{match['text']}"
         )
 
@@ -133,18 +114,20 @@ def answer_question(question: str, top_k: int = None):
             "filename": metadata.get("filename", "Unknown"),
             "page": page,
             "excerpt": match["text"][:500],
-            "distance": match["distance"],
+            "distance": match.get("distance"),
+            "retrieval_methods": match.get("retrieval_methods", []),
         })
 
-    # Initialize Gemini.
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    client = genai.Client(
+        api_key=GEMINI_API_KEY
+    )
 
-    # Generate an answer using retrieved document context.
     response = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=(
             "Answer the question using the context below.\n\n"
-            f"DOCUMENT CONTEXT:\n\n{chr(10).join(context_parts)}\n\n"
+            "DOCUMENT CONTEXT:\n\n"
+            f"{chr(10).join(context_parts)}\n\n"
             f"QUESTION: {question}"
         ),
         config=types.GenerateContentConfig(
