@@ -146,4 +146,3 @@ def answer_question(question: str, top_k: int = None):
         )
 
     return answer, sources
-from app.rag.vector_store import search_hybrid_chunks
