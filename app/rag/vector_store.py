@@ -2,10 +2,26 @@
 import re
 
 import chromadb
+from google import genai
+from google.genai import types
 from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
 
-from app.core.config import CHROMA_DIR, EMBEDDING_MODEL
+from app.core.config import (
+    CHROMA_DIR,
+    GEMINI_API_KEY,
+    GEMINI_EMBEDDING_MODEL,
+    GEMINI_EMBEDDING_DIMENSIONS,
+    EMBEDDING_BATCH_SIZE,
+    GEMINI_COLLECTION_NAME,
+)
+
+
+# --------------------------------------------------
+# RETRIEVAL CONFIGURATION
+# --------------------------------------------------
+
+RRF_K = 60
+CANDIDATE_MULTIPLIER = 3
 
 
 # --------------------------------------------------
@@ -17,31 +33,170 @@ _client = chromadb.PersistentClient(
 )
 
 _collection = _client.get_or_create_collection(
-    name="documind_documents",
+    name=GEMINI_COLLECTION_NAME,
     metadata={"hnsw:space": "cosine"},
 )
 
-_embedder = SentenceTransformer(EMBEDDING_MODEL)
+
+# --------------------------------------------------
+# GEMINI CLIENT
+# --------------------------------------------------
+
+_gemini_client = None
+
+
+def _get_gemini_client():
+    """Initialize and reuse the Gemini API client."""
+    global _gemini_client
+
+    if not GEMINI_API_KEY:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not configured."
+        )
+
+    if _gemini_client is None:
+        _gemini_client = genai.Client(
+            api_key=GEMINI_API_KEY
+        )
+
+    return _gemini_client
+
+
+# --------------------------------------------------
+# GEMINI EMBEDDING PROVIDER
+# --------------------------------------------------
+
+class GeminiEmbedder:
+    """
+    Gemini embedding provider.
+
+    Retains the encode interface for compatibility
+    with existing vector-store tests.
+    """
+
+    def encode(
+        self,
+        texts,
+        normalize_embeddings=True,
+        task_type="RETRIEVAL_DOCUMENT",
+    ):
+        if not texts:
+            return []
+
+        client = _get_gemini_client()
+        all_embeddings = []
+
+        for start in range(
+            0,
+            len(texts),
+            EMBEDDING_BATCH_SIZE,
+        ):
+            batch = texts[
+                start:start + EMBEDDING_BATCH_SIZE
+            ]
+
+            response = client.models.embed_content(
+                model=GEMINI_EMBEDDING_MODEL,
+                contents=batch,
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=(
+                        GEMINI_EMBEDDING_DIMENSIONS
+                    ),
+                ),
+            )
+
+            embeddings = response.embeddings or []
+
+            if len(embeddings) != len(batch):
+                raise RuntimeError(
+                    "Gemini returned an unexpected "
+                    "number of embeddings."
+                )
+
+            for embedding in embeddings:
+                values = getattr(
+                    embedding,
+                    "values",
+                    None,
+                )
+
+                if values is None:
+                    raise RuntimeError(
+                        "Gemini returned an empty embedding."
+                    )
+
+                if len(values) != GEMINI_EMBEDDING_DIMENSIONS:
+                    raise RuntimeError(
+                        "Gemini returned an embedding "
+                        "with an unexpected dimension."
+                    )
+
+                all_embeddings.append(list(values))
+
+        return all_embeddings
+
+
+_embedder = GeminiEmbedder()
+
+
+# --------------------------------------------------
+# EMBEDDING HELPER
+# --------------------------------------------------
+
+def _embed_texts(
+    texts: list[str],
+    task_type: str,
+) -> list[list[float]]:
+    """
+    Generate document or query embeddings.
+
+    Supports fake encode-compatible embedders
+    used by the existing automated tests.
+    """
+
+    if isinstance(_embedder, GeminiEmbedder):
+        return _as_list(
+            _embedder.encode(
+                texts,
+                normalize_embeddings=True,
+                task_type=task_type,
+            )
+        )
+
+    return _as_list(
+        _embedder.encode(
+            texts,
+            normalize_embeddings=True,
+        )
+    )
 
 
 # --------------------------------------------------
 # VALIDATION AND HELPERS
 # --------------------------------------------------
 
-def validate_search(question: str, top_k: int) -> None:
+def validate_search(
+    question: str,
+    top_k: int,
+) -> None:
+
     if not isinstance(question, str) or not question.strip():
-        raise ValueError("Question cannot be empty.")
+        raise ValueError(
+            "Question cannot be empty."
+        )
 
     if (
         not isinstance(top_k, int)
         or isinstance(top_k, bool)
         or top_k < 1
     ):
-        raise ValueError("top_k must be a positive integer.")
+        raise ValueError(
+            "top_k must be a positive integer."
+        )
 
 
 def _as_list(value):
-    """Convert NumPy-like values into ordinary Python lists."""
     if value is None:
         return None
 
@@ -52,7 +207,6 @@ def _as_list(value):
 
 
 def _sort_value(value):
-    """Produce a consistent sort key for page and chunk indexes."""
     try:
         return (0, float(value))
     except (TypeError, ValueError):
@@ -67,7 +221,10 @@ def tokenize(text: str) -> list[str]:
     if not isinstance(text, str):
         return []
 
-    return re.findall(r"\w+", text.lower())
+    return re.findall(
+        r"\w+",
+        text.lower(),
+    )
 
 
 # --------------------------------------------------
@@ -79,6 +236,7 @@ def add_chunks(
     metadatas: list[dict],
     ids: list[str],
 ) -> None:
+
     if not texts:
         return
 
@@ -89,11 +247,9 @@ def add_chunks(
             "Texts, metadata, and IDs must have equal lengths."
         )
 
-    embeddings = _as_list(
-        _embedder.encode(
-            texts,
-            normalize_embeddings=True,
-        )
+    embeddings = _embed_texts(
+        texts,
+        task_type="RETRIEVAL_DOCUMENT",
     )
 
     _collection.add(
@@ -108,9 +264,17 @@ def add_chunks(
 # DELETE DOCUMENT CHUNKS
 # --------------------------------------------------
 
-def delete_document_chunks(document_id: str) -> None:
-    if not isinstance(document_id, str) or not document_id.strip():
-        raise ValueError("Document ID must be a non-empty string.")
+def delete_document_chunks(
+    document_id: str,
+) -> None:
+
+    if (
+        not isinstance(document_id, str)
+        or not document_id.strip()
+    ):
+        raise ValueError(
+            "Document ID must be a non-empty string."
+        )
 
     _collection.delete(
         where={"document_id": document_id}
@@ -121,9 +285,17 @@ def delete_document_chunks(document_id: str) -> None:
 # GET DOCUMENT CHUNKS
 # --------------------------------------------------
 
-def get_document_chunks(document_id: str) -> list[dict]:
-    if not isinstance(document_id, str) or not document_id.strip():
-        raise ValueError("Document ID must be a non-empty string.")
+def get_document_chunks(
+    document_id: str,
+) -> list[dict]:
+
+    if (
+        not isinstance(document_id, str)
+        or not document_id.strip()
+    ):
+        raise ValueError(
+            "Document ID must be a non-empty string."
+        )
 
     result = _collection.get(
         where={"document_id": document_id},
@@ -172,8 +344,12 @@ def get_document_chunks(document_id: str) -> list[dict]:
 
     chunks.sort(
         key=lambda chunk: (
-            _sort_value(chunk["metadata"].get("page", 0)),
-            _sort_value(chunk["metadata"].get("chunk_index", 0)),
+            _sort_value(
+                chunk["metadata"].get("page", 0)
+            ),
+            _sort_value(
+                chunk["metadata"].get("chunk_index", 0)
+            ),
         )
     )
 
@@ -184,16 +360,37 @@ def get_document_chunks(document_id: str) -> list[dict]:
 # RESTORE DOCUMENT CHUNKS
 # --------------------------------------------------
 
-def restore_document_chunks(chunks: list[dict]) -> None:
+def restore_document_chunks(
+    chunks: list[dict],
+) -> None:
+
     if not chunks:
         return
 
-    ids = [chunk["id"] for chunk in chunks]
-    documents = [chunk["text"] for chunk in chunks]
-    metadatas = [chunk["metadata"] for chunk in chunks]
-    embeddings = [chunk.get("embedding") for chunk in chunks]
+    ids = [
+        chunk["id"]
+        for chunk in chunks
+    ]
 
-    if any(embedding is None for embedding in embeddings):
+    documents = [
+        chunk["text"]
+        for chunk in chunks
+    ]
+
+    metadatas = [
+        chunk["metadata"]
+        for chunk in chunks
+    ]
+
+    embeddings = [
+        chunk.get("embedding")
+        for chunk in chunks
+    ]
+
+    if any(
+        embedding is None
+        for embedding in embeddings
+    ):
         raise ValueError(
             "Cannot restore chunks without their embeddings."
         )
@@ -214,13 +411,12 @@ def search_chunks(
     question: str,
     top_k: int = 4,
 ) -> list[dict]:
+
     validate_search(question, top_k)
 
-    question_embedding = _as_list(
-        _embedder.encode(
-            [question],
-            normalize_embeddings=True,
-        )
+    question_embedding = _embed_texts(
+        [question],
+        task_type="RETRIEVAL_QUERY",
     )
 
     result = _collection.query(
@@ -241,6 +437,7 @@ def search_chunks(
     matches = []
 
     for index, document in enumerate(documents):
+
         metadata = (
             metadatas[index]
             if index < len(metadatas)
@@ -281,6 +478,7 @@ def search_keyword_chunks(
     question: str,
     top_k: int = 4,
 ) -> list[dict]:
+
     validate_search(question, top_k)
 
     result = _collection.get(
@@ -315,12 +513,15 @@ def search_keyword_chunks(
         return []
 
     bm25 = BM25Okapi(tokenized_documents)
+
     scores = bm25.get_scores(query_tokens)
 
     query_token_set = set(query_tokens)
+
     candidates = []
 
     for index, tokens in enumerate(tokenized_documents):
+
         if not query_token_set.intersection(tokens):
             continue
 
@@ -346,18 +547,22 @@ def search_keyword_chunks(
 
 def reciprocal_rank_fusion(
     rankings: list[list[dict]],
-    k: int = 60,
+    k: int = RRF_K,
 ) -> list[dict]:
+
     if (
         not isinstance(k, int)
         or isinstance(k, bool)
         or k < 1
     ):
-        raise ValueError("k must be a positive integer.")
+        raise ValueError(
+            "k must be a positive integer."
+        )
 
     fused = {}
 
     for ranking_index, ranking in enumerate(rankings):
+
         method = (
             "dense"
             if ranking_index == 0
@@ -367,20 +572,24 @@ def reciprocal_rank_fusion(
         )
 
         for rank, match in enumerate(ranking, start=1):
+
             chunk_id = match.get("id")
 
-            # Use text and metadata when an ID is unavailable.
             if chunk_id is None:
+
                 metadata_key = repr(
                     sorted(
-                        (match.get("metadata") or {}).items()
+                        (match.get("metadata") or {}).items(),
+                        key=lambda item: str(item[0]),
                     )
                 )
+
                 key = (
                     "fallback",
                     match.get("text", ""),
                     metadata_key,
                 )
+
             else:
                 key = ("id", chunk_id)
 
@@ -396,17 +605,20 @@ def reciprocal_rank_fusion(
 
             item = fused[key]
 
-            item["hybrid_score"] += 1.0 / (k + rank)
+            item["hybrid_score"] += (
+                1.0 / (k + rank)
+            )
 
             if method not in item["retrieval_methods"]:
                 item["retrieval_methods"].append(method)
 
-            # Preserve the original semantic-search distance.
             if (
                 method == "dense"
                 and match.get("distance") is not None
             ):
-                item["distance"] = float(match["distance"])
+                item["distance"] = float(
+                    match["distance"]
+                )
 
     return sorted(
         fused.values(),
@@ -423,9 +635,12 @@ def search_hybrid_chunks(
     question: str,
     top_k: int = 4,
 ) -> list[dict]:
+
     validate_search(question, top_k)
 
-    candidate_limit = top_k * 3
+    candidate_limit = (
+        top_k * CANDIDATE_MULTIPLIER
+    )
 
     dense_matches = search_chunks(
         question,
@@ -438,7 +653,10 @@ def search_hybrid_chunks(
     )
 
     fused_results = reciprocal_rank_fusion(
-        [dense_matches, keyword_matches]
+        [
+            dense_matches,
+            keyword_matches,
+        ]
     )
 
     return fused_results[:top_k]

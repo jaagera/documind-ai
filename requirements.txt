@@ -4,7 +4,6 @@ python-multipart
 pydantic
 pypdf
 chromadb
-sentence-transformers
 pytest
 google-genai
 python-dotenv

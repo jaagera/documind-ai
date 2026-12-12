@@ -1,9 +1,18 @@
 
+from types import SimpleNamespace
+
+import pytest
+
 from app.rag import vector_store
 
 
+# --------------------------------------------------
+# TEST DOUBLES
+# --------------------------------------------------
+
+
 class FakeEmbedder:
-    """Simulates the SentenceTransformer model."""
+    """Simulates an encode-compatible embedding provider."""
 
     def encode(self, texts, normalize_embeddings=True):
         assert normalize_embeddings is True
@@ -30,6 +39,7 @@ class FakeCollection:
     def query(self, **kwargs):
         self.query_data = kwargs
         return {
+            "ids": [["chunk-1"]],
             "documents": [["Python is useful."]],
             "metadatas": [[{"filename": "sample.txt", "page": 0}]],
             "distances": [[0.15]],
@@ -40,6 +50,37 @@ class FakeCollection:
 
     def count(self):
         return self.total_chunks
+
+
+class FakeGeminiModels:
+    """Simulates Gemini's embedding API."""
+
+    def __init__(self, response_factory=None):
+        self.calls = []
+        self.response_factory = response_factory
+
+    def embed_content(self, **kwargs):
+        self.calls.append(kwargs)
+
+        if self.response_factory:
+            return self.response_factory(kwargs)
+
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[0.1, 0.2, 0.3])
+                for _ in kwargs["contents"]
+            ]
+        )
+
+
+class FakeGeminiClient:
+    def __init__(self, response_factory=None):
+        self.models = FakeGeminiModels(response_factory)
+
+
+# --------------------------------------------------
+# EXISTING VECTOR STORE TESTS
+# --------------------------------------------------
 
 
 def test_add_chunks_stores_embeddings(monkeypatch):
@@ -106,3 +147,157 @@ def test_count_chunks(monkeypatch):
 
     assert vector_store.count_chunks() == 12
 
+
+# --------------------------------------------------
+# GEMINI EMBEDDING TESTS
+# --------------------------------------------------
+
+
+def configure_gemini(monkeypatch, client):
+    monkeypatch.setattr(
+        vector_store,
+        "_get_gemini_client",
+        lambda: client,
+    )
+
+    monkeypatch.setattr(
+        vector_store,
+        "GEMINI_EMBEDDING_DIMENSIONS",
+        3,
+    )
+
+    monkeypatch.setattr(
+        vector_store,
+        "GEMINI_EMBEDDING_MODEL",
+        "gemini-embedding-001",
+    )
+
+
+def test_gemini_embedding_generates_vectors(monkeypatch):
+    client = FakeGeminiClient()
+    configure_gemini(monkeypatch, client)
+
+    embedder = vector_store.GeminiEmbedder()
+
+    result = embedder.encode(
+        ["Python is useful."],
+        task_type="RETRIEVAL_DOCUMENT",
+    )
+
+    assert result == [[0.1, 0.2, 0.3]]
+    assert len(client.models.calls) == 1
+
+    call = client.models.calls[0]
+
+    assert call["model"] == "gemini-embedding-001"
+    assert call["contents"] == ["Python is useful."]
+    assert call["config"].task_type == "RETRIEVAL_DOCUMENT"
+    assert call["config"].output_dimensionality == 3
+
+
+def test_gemini_embedding_batches_texts(monkeypatch):
+    client = FakeGeminiClient()
+    configure_gemini(monkeypatch, client)
+
+    monkeypatch.setattr(
+        vector_store,
+        "EMBEDDING_BATCH_SIZE",
+        2,
+    )
+
+    embedder = vector_store.GeminiEmbedder()
+
+    result = embedder.encode(
+        ["one", "two", "three", "four", "five"]
+    )
+
+    assert len(result) == 5
+    assert len(client.models.calls) == 3
+
+    assert client.models.calls[0]["contents"] == ["one", "two"]
+    assert client.models.calls[1]["contents"] == ["three", "four"]
+    assert client.models.calls[2]["contents"] == ["five"]
+
+
+def test_gemini_embedding_empty_input_does_not_call_api(monkeypatch):
+    client = FakeGeminiClient()
+    configure_gemini(monkeypatch, client)
+
+    embedder = vector_store.GeminiEmbedder()
+
+    assert embedder.encode([]) == []
+    assert client.models.calls == []
+
+
+def test_gemini_embedding_rejects_wrong_embedding_count(monkeypatch):
+    def wrong_response(kwargs):
+        return SimpleNamespace(embeddings=[])
+
+    client = FakeGeminiClient(wrong_response)
+    configure_gemini(monkeypatch, client)
+
+    embedder = vector_store.GeminiEmbedder()
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        embedder.encode(["Python"])
+
+
+def test_gemini_embedding_rejects_wrong_dimensions(monkeypatch):
+    def wrong_response(kwargs):
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[0.1, 0.2])
+            ]
+        )
+
+    client = FakeGeminiClient(wrong_response)
+    configure_gemini(monkeypatch, client)
+
+    embedder = vector_store.GeminiEmbedder()
+
+    with pytest.raises(RuntimeError, match="dimension"):
+        embedder.encode(["Python"])
+
+
+def test_gemini_embedding_rejects_missing_values(monkeypatch):
+    def wrong_response(kwargs):
+        return SimpleNamespace(
+            embeddings=[SimpleNamespace(values=None)]
+        )
+
+    client = FakeGeminiClient(wrong_response)
+    configure_gemini(monkeypatch, client)
+
+    embedder = vector_store.GeminiEmbedder()
+
+    with pytest.raises(RuntimeError, match="empty embedding"):
+        embedder.encode(["Python"])
+
+
+def test_gemini_query_uses_retrieval_query_task(monkeypatch):
+    client = FakeGeminiClient()
+    configure_gemini(monkeypatch, client)
+
+    monkeypatch.setattr(
+        vector_store,
+        "_embedder",
+        vector_store.GeminiEmbedder(),
+    )
+
+    vector_store._embed_texts(
+        ["What is Python?"],
+        task_type="RETRIEVAL_QUERY",
+    )
+
+    assert (
+        client.models.calls[0]["config"].task_type
+        == "RETRIEVAL_QUERY"
+    )
+
+
+def test_missing_gemini_api_key_raises_error(monkeypatch):
+    monkeypatch.setattr(vector_store, "_gemini_client", None)
+    monkeypatch.setattr(vector_store, "GEMINI_API_KEY", "")
+
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        vector_store._get_gemini_client()
