@@ -1,4 +1,5 @@
 
+import re
 import hashlib
 import json
 import logging
@@ -27,21 +28,148 @@ logger = logging.getLogger(__name__)
 MANIFEST_PATH = STORAGE_DIR / "documents.json"
 ALLOWED_EXTENSIONS = {".txt", ".pdf"}
 
+WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
 _document_operation_lock = RLock()
 
 
 def _synchronized_document_operation(function):
     """Serialize document operations within this process."""
+
     @wraps(function)
     def wrapper(*args, **kwargs):
         with _document_operation_lock:
             return function(*args, **kwargs)
+
     return wrapper
 
 
 class DuplicateDocumentError(ValueError):
     """Raised when identical document content already exists."""
 
+
+def _validate_manifest_documents(documents: list[dict]) -> None:
+    """
+    Validate document manifest records before reading or writing.
+
+    Supports legacy records containing only id and filename.
+    Optional fields are validated whenever they are present.
+    """
+
+    if not isinstance(documents, list):
+        raise ValueError("Document manifest must be a list.")
+
+    seen_ids = set()
+
+    for index, document in enumerate(documents):
+
+        # Validate document record.
+        if not isinstance(document, dict):
+            raise ValueError(
+                f"Document record at index {index} must be an object."
+            )
+
+        # Validate document ID.
+        document_id = document.get("id")
+
+        if (
+            not isinstance(document_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", document_id)
+        ):
+            raise ValueError(
+                f"Document at index {index} has an invalid ID."
+            )
+
+        # Reject duplicate document IDs.
+        if document_id in seen_ids:
+            raise ValueError(
+                f"Duplicate document ID: {document_id}"
+            )
+
+        seen_ids.add(document_id)
+
+        # Validate filename.
+        filename = document.get("filename")
+
+        reserved_name = (
+            filename.split(".", 1)[0].rstrip(" .").upper()
+            if isinstance(filename, str)
+            else ""
+        )
+
+        if (
+            not isinstance(filename, str)
+            or not filename.strip()
+            or filename.endswith((" ", "."))
+            or filename in {".", ".."}
+            or "/" in filename
+            or "\\" in filename
+            or any(character in '<>:"/\\|?*' for character in filename)
+            or any(ord(character) < 32 for character in filename)
+            or Path(filename).name != filename
+            or reserved_name in WINDOWS_RESERVED_NAMES
+        ):
+            raise ValueError(
+                f"Document {document_id} has an unsafe filename."
+            )
+
+        # Validate filename extension.
+        suffix = Path(filename).suffix.lower()
+
+        if suffix not in ALLOWED_EXTENSIONS:
+            raise ValueError(
+                f"Document {document_id} has an unsupported filename extension."
+            )
+
+        # Validate optional file type.
+        if "file_type" in document:
+            file_type = document["file_type"]
+
+            if (
+                not isinstance(file_type, str)
+                or file_type not in {"pdf", "txt"}
+            ):
+                raise ValueError(
+                    f"Document {document_id} has an invalid file type."
+                )
+
+            if suffix != f".{file_type}":
+                raise ValueError(
+                    f"Document {document_id} has a mismatched file type."
+                )
+
+        # Validate optional numeric fields.
+        for field in ("pages", "chunks"):
+            if field in document:
+                value = document[field]
+
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value <= 0
+                ):
+                    raise ValueError(
+                        f"Document {document_id} has an invalid {field} value."
+                    )
+
+        # Validate optional SHA-256 fingerprint.
+        if "content_hash" in document:
+            content_hash = document["content_hash"]
+
+            if (
+                not isinstance(content_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", content_hash)
+            ):
+                raise ValueError(
+                    f"Document {document_id} has an invalid content hash."
+                )
 
 
 # --------------------------------------------------
@@ -55,11 +183,10 @@ class DocumentManifestError(RuntimeError):
 @_synchronized_document_operation
 def _read_manifest() -> list[dict]:
     """
-    Read document records from the manifest.
+    Read and validate document records from the manifest.
 
     Missing manifests represent an empty document collection.
-    Corrupted or unreadable manifests raise an error rather
-    than silently returning an empty collection.
+    Corrupted, invalid or unreadable manifests raise an error.
     """
 
     if not MANIFEST_PATH.exists():
@@ -70,16 +197,13 @@ def _read_manifest() -> list[dict]:
             MANIFEST_PATH.read_text(encoding="utf-8")
         )
 
-        if not isinstance(documents, list):
-            raise ValueError(
-                "Invalid document manifest format."
-            )
+        _validate_manifest_documents(documents)
 
         return documents
 
-    except (json.JSONDecodeError, OSError, ValueError) as exc:
+    except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
         logger.exception(
-            "Failed to read document manifest."
+            "Failed to read or validate document manifest."
         )
 
         raise DocumentManifestError(
@@ -90,12 +214,14 @@ def _read_manifest() -> list[dict]:
 @_synchronized_document_operation
 def _write_manifest(documents: list[dict]) -> None:
     """
-    Atomically update the document manifest.
+    Validate and atomically update the document manifest.
 
-    Writes to a temporary file in the same directory,
-    synchronizes the file, and replaces the original
-    manifest only after the temporary write succeeds.
+    The existing manifest is replaced only after the temporary
+    file has been completely written and synchronized.
     """
+
+    # Validate before creating directories or temporary files.
+    _validate_manifest_documents(documents)
 
     manifest_directory = MANIFEST_PATH.parent
 
@@ -104,7 +230,6 @@ def _write_manifest(documents: list[dict]) -> None:
         exist_ok=True,
     )
 
-    # Serialize before touching the existing manifest.
     serialized_documents = json.dumps(
         documents,
         indent=2,
@@ -114,7 +239,6 @@ def _write_manifest(documents: list[dict]) -> None:
     temporary_path = None
 
     try:
-        # Create a temporary file beside the manifest.
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -127,15 +251,10 @@ def _write_manifest(documents: list[dict]) -> None:
             temporary_path = Path(temporary_file.name)
 
             temporary_file.write(serialized_documents)
-
-            # Flush Python's buffered data.
             temporary_file.flush()
 
-            # Request synchronization with the filesystem.
             os.fsync(temporary_file.fileno())
 
-        # Replace the original only after the temporary
-        # file has been completely written and closed.
         os.replace(
             temporary_path,
             MANIFEST_PATH,
@@ -146,7 +265,6 @@ def _write_manifest(documents: list[dict]) -> None:
         )
 
     finally:
-        # Remove temporary files if writing or replacement fails.
         if temporary_path is not None:
             try:
                 temporary_path.unlink(missing_ok=True)
@@ -159,13 +277,13 @@ def _write_manifest(documents: list[dict]) -> None:
                 )
 
 
-
 # --------------------------------------------------
 # DUPLICATE DOCUMENT PROTECTION
 # --------------------------------------------------
 
 def _calculate_content_hash(content: bytes) -> str:
     """Return the SHA-256 fingerprint of document bytes."""
+
     return hashlib.sha256(content).hexdigest()
 
 
@@ -199,9 +317,7 @@ def _is_duplicate_content(
         if not document_id or file_type not in {"pdf", "txt"}:
             continue
 
-        stored_path = (
-            UPLOAD_DIR / f"{document_id}.{file_type}"
-        )
+        stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
 
         try:
             if not stored_path.is_file():
@@ -335,7 +451,7 @@ def ingest_file(
             "File exceeds the maximum upload size."
         )
 
-    # Check for duplicate content before any expensive processing.
+    # Check for duplicate content before expensive processing.
     original_documents = _read_manifest()
 
     if _is_duplicate_content(

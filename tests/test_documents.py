@@ -767,3 +767,198 @@ def test_corrupted_manifest_raises_document_manifest_error(
 
     with pytest.raises(document_service.DocumentManifestError):
         document_service._read_manifest()
+
+# --------------------------------------------------
+# DOCUMENT MANIFEST VALIDATION TESTS
+# --------------------------------------------------
+
+INVALID_MANIFEST_DOCUMENTS = [
+    # Invalid document IDs.
+    [{"id": "", "filename": "report.txt"}],
+    [{"id": "../escape", "filename": "report.txt"}],
+    [{"id": "bad id", "filename": "report.txt"}],
+    [{"id": 123, "filename": "report.txt"}],
+
+    # Duplicate document IDs.
+    [
+        {"id": "duplicate", "filename": "first.txt"},
+        {"id": "duplicate", "filename": "second.txt"},
+    ],
+
+    # Invalid filenames.
+    [{"id": "doc-1", "filename": ""}],
+    [{"id": "doc-1", "filename": "../report.txt"}],
+    [{"id": "doc-1", "filename": "..\\report.txt"}],
+    [{"id": "doc-1", "filename": "report.exe"}],
+    [{"id": "doc-1", "filename": "report?.txt"}],
+    [{"id": "doc-1", "filename": "CON.txt"}],
+    [{"id": "doc-1", "filename": "NUL.pdf"}],
+    [{"id": "doc-1", "filename": "PRN.txt"}],
+    [{"id": "doc-1", "filename": "AUX.pdf"}],
+    [{"id": "doc-1", "filename": "COM1.txt"}],
+    [{"id": "doc-1", "filename": "LPT1.pdf"}],
+    [{"id": "doc-1", "filename": "report.txt."}],
+    [{"id": "doc-1", "filename": "report.txt "}],
+
+    # Invalid file types.
+    [
+        {
+            "id": "doc-1",
+            "filename": "report.txt",
+            "file_type": "exe",
+        }
+    ],
+    [
+        {
+            "id": "doc-1",
+            "filename": "report.pdf",
+            "file_type": "txt",
+        }
+    ],
+
+    # Invalid page counts.
+    [{"id": "doc-1", "filename": "report.txt", "pages": 0}],
+    [{"id": "doc-1", "filename": "report.txt", "pages": -1}],
+    [{"id": "doc-1", "filename": "report.txt", "pages": True}],
+    [{"id": "doc-1", "filename": "report.txt", "pages": 1.5}],
+
+    # Invalid chunk counts.
+    [{"id": "doc-1", "filename": "report.txt", "chunks": 0}],
+    [{"id": "doc-1", "filename": "report.txt", "chunks": False}],
+    [{"id": "doc-1", "filename": "report.txt", "chunks": "5"}],
+
+    # Invalid SHA-256 fingerprints.
+    [
+        {
+            "id": "doc-1",
+            "filename": "report.txt",
+            "content_hash": "A" * 64,
+        }
+    ],
+    [
+        {
+            "id": "doc-1",
+            "filename": "report.txt",
+            "content_hash": "g" * 64,
+        }
+    ],
+    [
+        {
+            "id": "doc-1",
+            "filename": "report.txt",
+            "content_hash": "a" * 63,
+        }
+    ],
+    [
+        {
+            "id": "doc-1",
+            "filename": "report.txt",
+            "content_hash": "a" * 65,
+        }
+    ],
+    [
+        {
+            "id": "doc-1",
+            "filename": "report.txt",
+            "content_hash": 123,
+        }
+    ],
+]
+
+
+@pytest.mark.parametrize(
+    "documents",
+    INVALID_MANIFEST_DOCUMENTS,
+)
+def test_write_manifest_rejects_invalid_documents(
+    monkeypatch,
+    tmp_path,
+    documents,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    with pytest.raises(ValueError):
+        document_service._write_manifest(documents)
+
+    assert not document_service.MANIFEST_PATH.exists()
+
+
+@pytest.mark.parametrize(
+    "documents",
+    INVALID_MANIFEST_DOCUMENTS,
+)
+def test_read_manifest_rejects_invalid_documents(
+    monkeypatch,
+    tmp_path,
+    documents,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    document_service.MANIFEST_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    document_service.MANIFEST_PATH.write_text(
+        document_service.json.dumps(documents),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        document_service.DocumentManifestError
+    ):
+        document_service._read_manifest()
+
+
+def test_manifest_validation_accepts_legacy_document(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    documents = [
+        {
+            "id": "legacy-doc_1",
+            "filename": "report.txt",
+        }
+    ]
+
+    document_service._write_manifest(documents)
+
+    assert document_service._read_manifest() == documents
+
+
+def test_manifest_validation_accepts_complete_document(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    documents = [
+        {
+            "id": "doc-123",
+            "filename": "report.pdf",
+            "file_type": "pdf",
+            "pages": 3,
+            "chunks": 8,
+            "content_hash": "a" * 64,
+        }
+    ]
+
+    document_service._write_manifest(documents)
+
+    assert document_service._read_manifest() == documents
+
+
+def test_manifest_validation_rejects_non_object_record(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    documents = [
+        "not-a-document-object"
+    ]
+
+    with pytest.raises(ValueError):
+        document_service._write_manifest(documents)
