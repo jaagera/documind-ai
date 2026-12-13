@@ -3,6 +3,7 @@ from fastapi import APIRouter, File, HTTPException, UploadFile, status
 
 from app.core.config import MAX_UPLOAD_SIZE
 from app.services.document_service import (
+    DuplicateDocumentError,
     ingest_file,
     list_documents,
     remove_document,
@@ -36,15 +37,21 @@ async def upload_document(file: UploadFile = File(...)):
     except HTTPException:
         raise
 
+    except DuplicateDocumentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
     except ValueError as exc:
         raise HTTPException(
-            status_code=400,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
 
     except Exception as exc:
         raise HTTPException(
-            status_code=500,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Document processing failed: {exc}",
         ) from exc
 
@@ -61,7 +68,7 @@ def get_documents():
 def delete_document(document_id: str):
     if not remove_document(document_id):
         raise HTTPException(
-            status_code=404,
+            status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found.",
         )
 
