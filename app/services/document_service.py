@@ -16,7 +16,6 @@ from app.core.config import (
 from app.rag.chunker import split_text
 from app.rag.vector_store import add_chunks
 
-
 logger = logging.getLogger(__name__)
 
 MANIFEST_PATH = STORAGE_DIR / "documents.json"
@@ -37,7 +36,9 @@ def _read_manifest() -> list[dict]:
         )
 
         if not isinstance(documents, list):
-            raise ValueError("Invalid document manifest format.")
+            raise ValueError(
+                "Invalid document manifest format."
+            )
 
         return documents
 
@@ -71,17 +72,22 @@ def _extract_pages(
 
     TXT documents use None as their page number.
     PDF pages are numbered starting from 1.
+
+    UTF-8 BOM characters are automatically handled
+    when extracting TXT documents.
     """
 
     suffix = path.suffix.lower()
 
     if suffix == ".txt":
         return [
-            (None, path.read_text(encoding="utf-8"))
+            (None, path.read_text(encoding="utf-8-sig"))
         ]
 
     if suffix != ".pdf":
-        raise ValueError("Only PDF and TXT files are supported.")
+        raise ValueError(
+            "Only PDF and TXT files are supported."
+        )
 
     reader = PdfReader(str(path))
 
@@ -109,6 +115,7 @@ def ingest_file(
     Supports both call styles:
 
         ingest_file(filename, file_content)
+
         ingest_file(filename, file_type, file_content)
     """
 
@@ -126,7 +133,9 @@ def ingest_file(
     # Support the original two-argument interface.
     if isinstance(file_type, bytes) and file_content is None:
         file_content = file_type
-        file_type = Path(safe_name).suffix.lower().lstrip(".")
+        file_type = Path(
+            safe_name
+        ).suffix.lower().lstrip(".")
 
     if not isinstance(file_type, str):
         raise ValueError("File type must be a string.")
@@ -134,12 +143,16 @@ def ingest_file(
     file_type = file_type.lower().lstrip(".")
 
     if file_type not in {"pdf", "txt"}:
-        raise ValueError("Only PDF and TXT files are supported.")
+        raise ValueError(
+            "Only PDF and TXT files are supported."
+        )
 
     suffix = Path(safe_name).suffix.lower()
 
     if suffix not in ALLOWED_EXTENSIONS:
-        raise ValueError("Only PDF and TXT files are supported.")
+        raise ValueError(
+            "Only PDF and TXT files are supported."
+        )
 
     if suffix != f".{file_type}":
         raise ValueError(
@@ -153,7 +166,9 @@ def ingest_file(
         raise ValueError("The uploaded file is empty.")
 
     if len(file_content) > MAX_UPLOAD_SIZE:
-        raise ValueError("File exceeds the maximum upload size.")
+        raise ValueError(
+            "File exceeds the maximum upload size."
+        )
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
@@ -235,13 +250,14 @@ def ingest_file(
             "chunks": len(texts),
         }
 
-        # Add the document to the manifest.
+        # Add document to manifest.
         updated_documents = [
             *original_documents,
             document,
         ]
 
         manifest_update_attempted = True
+
         _write_manifest(updated_documents)
 
     except Exception:
@@ -250,7 +266,7 @@ def ingest_file(
             document_id,
         )
 
-        # Restore the original manifest if its update was attempted.
+        # Restore original manifest if its update was attempted.
         if manifest_update_attempted:
             try:
                 _write_manifest(original_documents)
@@ -274,7 +290,7 @@ def ingest_file(
                 document_id,
             )
 
-        # Remove the uploaded file.
+        # Remove uploaded file.
         try:
             stored_path.unlink(missing_ok=True)
 
@@ -338,7 +354,7 @@ def remove_document(document_id: str) -> bool:
         / f"{document_id}.{target['file_type']}"
     )
 
-    # Preserve the original uploaded file.
+    # Preserve original uploaded file.
     original_file = (
         stored_path.read_bytes()
         if stored_path.exists()
@@ -371,7 +387,7 @@ def remove_document(document_id: str) -> bool:
             document_id,
         )
 
-        # Restore the original uploaded file.
+        # Restore original uploaded file.
         try:
             if (
                 original_file is not None
@@ -385,7 +401,7 @@ def remove_document(document_id: str) -> bool:
                 document_id,
             )
 
-        # Restore the original manifest.
+        # Restore original manifest.
         try:
             _write_manifest(documents)
 
@@ -405,7 +421,7 @@ def remove_document(document_id: str) -> bool:
                 document_id,
             )
 
-        # Preserve the original deletion exception.
+        # Preserve original deletion exception.
         raise
 
     logger.info(
@@ -414,4 +430,3 @@ def remove_document(document_id: str) -> bool:
     )
 
     return True
-
