@@ -710,3 +710,60 @@ def test_concurrent_duplicate_uploads_only_store_one_document(
     assert len(document_service.list_documents()) == 1
     assert len(embedding_attempts) == 1
     assert len(list(upload_dir.iterdir())) == 1
+
+
+def test_write_manifest_atomically_creates_valid_manifest(
+    monkeypatch, tmp_path
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    documents = [
+        {"id": "doc-1", "filename": "report.txt"}
+    ]
+
+    document_service._write_manifest(documents)
+
+    assert document_service._read_manifest() == documents
+
+
+def test_failed_atomic_manifest_replace_preserves_original_manifest(
+    monkeypatch, tmp_path
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    original = [
+        {"id": "original", "filename": "original.txt"}
+    ]
+    updated = [
+        {"id": "updated", "filename": "updated.txt"}
+    ]
+
+    document_service._write_manifest(original)
+
+    def fail_replace(source, destination):
+        raise OSError("Simulated atomic replacement failure")
+
+    monkeypatch.setattr(document_service.os, "replace", fail_replace)
+
+    with pytest.raises(OSError):
+        document_service._write_manifest(updated)
+
+    assert document_service._read_manifest() == original
+
+
+def test_corrupted_manifest_raises_document_manifest_error(
+    monkeypatch, tmp_path
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    document_service.MANIFEST_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+    document_service.MANIFEST_PATH.write_text(
+        "{invalid json",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(document_service.DocumentManifestError):
+        document_service._read_manifest()
