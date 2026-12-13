@@ -1,11 +1,36 @@
 services:
   documind-ai:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+
     container_name: documind-ai
+
     ports:
       - "8000:8000"
+
     env_file:
-      - .env
+      - path: .env
+        required: false
+
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?GEMINI_API_KEY is required}
+      CHROMA_DIR: /app/chroma_db
+      STORAGE_DIR: /app/storage
+      UPLOAD_DIR: /app/storage/uploads
+
     volumes:
-      - ./storage:/app/storage
+      - documind-storage:/app/storage
+      - documind-chroma:/app/chroma_db
+
     restart: unless-stopped
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+volumes:
+  documind-storage:
+  documind-chroma:
