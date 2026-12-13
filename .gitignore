@@ -1,38 +1,41 @@
+
+# Python virtual environments
 .venv/
 venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.env
-storage/
-.DS_Store
 
-# Python
+# Python cache and test artifacts
+__pycache__/
 *.py[cod]
 .pytest_cache/
 .coverage
 htmlcov/
 
-# Environment and secrets
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
 
-# Local data and databases
+# Local databases and vector storage
 storage/
+chroma_db/
 *.db
 *.sqlite3
 
-# Virtual environments
-.venv/
-venv/
+# Temporary test documents
+documind-live-test.txt
+test-document.txt
 
-# IDE
+# Backup files
+*.backup.py
+
+# IDE settings
 .vscode/
 .idea/
 
-# OS
+# Operating system files
 .DS_Store
 
 # Temporary installation files
 rootless-install.sh
+
+documind_live_test.txt

@@ -2,12 +2,13 @@
 from google import genai
 from google.genai import types
 
-from app.core.config import GEMINI_API_KEY, GEMINI_MODEL, TOP_K
+from app.core.config import (
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+    TOP_K,
+    MAX_RETRIEVAL_DISTANCE,
+)
 from app.rag.vector_store import search_hybrid_chunks
-
-
-MAX_RETRIEVAL_DISTANCE = 0.75
-
 
 SYSTEM_PROMPT = """
 You are DocuMind AI, an intelligent document question-answering assistant.
