@@ -69,8 +69,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
     seen_ids = set()
 
     for index, document in enumerate(documents):
-
-        # Validate document record.
         if not isinstance(document, dict):
             raise ValueError(
                 f"Document record at index {index} must be an object."
@@ -85,6 +83,12 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
         ):
             raise ValueError(
                 f"Document at index {index} has an invalid ID."
+            )
+
+        # Reject Windows-reserved document IDs.
+        if document_id.upper() in WINDOWS_RESERVED_NAMES:
+            raise ValueError(
+                f"Document at index {index} has a reserved ID."
             )
 
         # Reject duplicate document IDs.
@@ -295,7 +299,7 @@ def _is_duplicate_content(
     Check whether identical document content already exists.
 
     New manifest entries use their stored SHA-256 fingerprint.
-    Older entries without fingerprints are checked against
+    Legacy entries without fingerprints are checked against
     their original uploaded files.
     """
 
@@ -310,11 +314,19 @@ def _is_duplicate_content(
 
             continue
 
-        # Backward compatibility for older manifest entries.
+        # Support legacy records without a file_type field.
         document_id = document.get("id")
+        filename = document.get("filename")
+
+        if not document_id or not isinstance(filename, str):
+            continue
+
         file_type = document.get("file_type")
 
-        if not document_id or file_type not in {"pdf", "txt"}:
+        if file_type is None:
+            file_type = Path(filename).suffix.lower().lstrip(".")
+
+        if file_type not in {"pdf", "txt"}:
             continue
 
         stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
@@ -325,10 +337,7 @@ def _is_duplicate_content(
 
             existing_content = stored_path.read_bytes()
 
-            if (
-                _calculate_content_hash(existing_content)
-                == incoming_hash
-            ):
+            if _calculate_content_hash(existing_content) == incoming_hash:
                 return True
 
         except OSError:
@@ -622,6 +631,7 @@ def remove_document(document_id: str) -> bool:
     """
     Remove a document and its vector chunks.
 
+    Supports legacy manifest records without file_type.
     Preserves the original file, manifest and vector chunks
     so that recovery can be attempted if deletion fails.
     """
@@ -645,10 +655,20 @@ def remove_document(document_id: str) -> bool:
         restore_document_chunks,
     )
 
-    stored_path = (
-        UPLOAD_DIR
-        / f"{document_id}.{target['file_type']}"
-    )
+    # Derive the file type from the filename for legacy records.
+    file_type = target.get("file_type")
+
+    if file_type is None:
+        file_type = Path(
+            target["filename"]
+        ).suffix.lower().lstrip(".")
+
+    if file_type not in {"pdf", "txt"}:
+        raise DocumentManifestError(
+            f"Document {document_id} has an unsupported file type."
+        )
+
+    stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
 
     # Preserve original uploaded file.
     original_file = (

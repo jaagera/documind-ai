@@ -89,7 +89,8 @@ def test_successful_document_ingestion(monkeypatch, tmp_path):
 
 
 def test_document_without_readable_text_is_rejected(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
 
@@ -106,7 +107,8 @@ def test_document_without_readable_text_is_rejected(
 
 
 def test_failed_manifest_write_rolls_back_document_and_chunks(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
 
@@ -156,7 +158,8 @@ def test_failed_manifest_write_rolls_back_document_and_chunks(
 
 
 def test_failed_vector_cleanup_still_removes_uploaded_file(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
 
@@ -207,11 +210,10 @@ def test_failed_vector_cleanup_still_removes_uploaded_file(
 
 
 def test_failed_manifest_write_preserves_document_during_deletion(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
-
-    # Create the temporary upload directory.
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     document = {
@@ -222,11 +224,9 @@ def test_failed_manifest_write_preserves_document_during_deletion(
         "chunks": 1,
     }
 
-    # Create a sample uploaded file.
     stored_file = upload_dir / "test-document-123.txt"
     stored_file.write_text("Sample content", encoding="utf-8")
 
-    # Create the initial manifest.
     document_service._write_manifest([document])
 
     deletion_attempts = []
@@ -258,8 +258,10 @@ def test_failed_manifest_write_preserves_document_during_deletion(
     assert document_service.list_documents() == [document]
     assert deletion_attempts == []
 
+
 def test_failed_file_deletion_preserves_document_and_vectors(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     from pathlib import Path
 
@@ -289,7 +291,6 @@ def test_failed_file_deletion_preserves_document_and_vectors(
     def fail_file_deletion(self, *args, **kwargs):
         if self == stored_file:
             raise OSError("Simulated file deletion failure")
-
         return original_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(
@@ -313,8 +314,10 @@ def test_failed_file_deletion_preserves_document_and_vectors(
     assert document_service.list_documents() == [document]
     assert deletion_attempts == []
 
+
 def test_vector_deletion_failure_restores_document_and_original_chunks(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -388,30 +391,26 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
         RuntimeError,
         match="Simulated vector deletion failure",
     ):
-        document_service.remove_document(
-            "recovery-document-789"
-        )
+        document_service.remove_document("recovery-document-789")
 
-    # The original uploaded file must be restored.
     assert stored_file.exists()
     assert stored_file.read_bytes() == original_content
 
-    # The original manifest entry must be restored.
     assert document_service.list_documents() == [document]
 
-    # The vector deletion must have been attempted.
     assert deletion_attempts == ["recovery-document-789"]
 
-    # Both original chunks must be restored with their original IDs.
     assert [chunk["id"] for chunk in restored_chunks] == [
         "recovery-document-789-0-0",
         "recovery-document-789-0-1",
     ]
 
-    # Original text, metadata and embeddings must survive.
     assert restored_chunks == original_chunks
+
+
 def test_duplicate_content_is_rejected_even_with_different_filename(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
 
@@ -455,7 +454,8 @@ def test_duplicate_content_is_rejected_even_with_different_filename(
 
 
 def test_duplicate_content_with_same_filename_is_rejected(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     setup_test_storage(monkeypatch, tmp_path)
 
@@ -473,25 +473,20 @@ def test_duplicate_content_with_same_filename_is_rejected(
 
     content = b"Repeated document content."
 
-    document_service.ingest_file(
-        "report.txt",
-        content,
-    )
+    document_service.ingest_file("report.txt", content)
 
     with pytest.raises(
         ValueError,
         match="already been uploaded",
     ):
-        document_service.ingest_file(
-            "report.txt",
-            content,
-        )
+        document_service.ingest_file("report.txt", content)
 
     assert len(document_service.list_documents()) == 1
 
 
 def test_different_content_with_same_filename_is_allowed(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     setup_test_storage(monkeypatch, tmp_path)
 
@@ -522,15 +517,12 @@ def test_different_content_with_same_filename_is_allowed(
     documents = document_service.list_documents()
 
     assert len(documents) == 2
-
-    assert (
-        documents[0]["content_hash"]
-        != documents[1]["content_hash"]
-    )
+    assert documents[0]["content_hash"] != documents[1]["content_hash"]
 
 
 def test_duplicate_legacy_document_without_hash_is_rejected(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -569,17 +561,85 @@ def test_duplicate_legacy_document_without_hash_is_rejected(
         ValueError,
         match="already been uploaded",
     ):
-        document_service.ingest_file(
-            "new-name.txt",
-            original_content,
-        )
+        document_service.ingest_file("new-name.txt", original_content)
 
     assert document_service.list_documents() == [legacy_document]
-
     assert split_attempts == []
     assert embedding_attempts == []
-
     assert list(upload_dir.iterdir()) == [stored_file]
+
+
+def test_duplicate_legacy_document_without_file_type_is_rejected(
+    monkeypatch,
+    tmp_path,
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    legacy_document = {
+        "id": "legacy-doc_456",
+        "filename": "old-report.txt",
+    }
+
+    original_content = b"Legacy document without file type."
+
+    stored_file = upload_dir / "legacy-doc_456.txt"
+    stored_file.write_bytes(original_content)
+
+    document_service._write_manifest([legacy_document])
+
+    documents = document_service.list_documents()
+
+    assert documents == [legacy_document]
+
+    assert document_service._is_duplicate_content(
+        original_content,
+        documents,
+    ) is True
+
+
+def test_legacy_document_without_file_type_can_be_deleted(
+    monkeypatch,
+    tmp_path,
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    legacy_document = {
+        "id": "legacy-delete-789",
+        "filename": "old-report.txt",
+    }
+
+    stored_file = upload_dir / "legacy-delete-789.txt"
+    stored_file.write_text(
+        "Legacy document content.",
+        encoding="utf-8",
+    )
+
+    document_service._write_manifest([legacy_document])
+
+    deletion_attempts = []
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.get_document_chunks",
+        lambda document_id: [],
+    )
+
+    def fake_delete_chunks(document_id):
+        deletion_attempts.append(document_id)
+
+    monkeypatch.setattr(
+        "app.rag.vector_store.delete_document_chunks",
+        fake_delete_chunks,
+    )
+
+    result = document_service.remove_document("legacy-delete-789")
+
+    assert result is True
+    assert not stored_file.exists()
+    assert document_service.list_documents() == []
+    assert deletion_attempts == ["legacy-delete-789"]
+
 
 def test_duplicate_upload_returns_http_409(monkeypatch):
     from fastapi.testclient import TestClient
@@ -612,7 +672,6 @@ def test_duplicate_upload_returns_http_409(monkeypatch):
     )
 
     assert response.status_code == 409
-
     assert response.json() == {
         "detail": "This document has already been uploaded."
     }
@@ -647,14 +706,14 @@ def test_invalid_document_upload_returns_http_400(monkeypatch):
     )
 
     assert response.status_code == 400
-
     assert response.json() == {
         "detail": "Invalid document content."
     }
 
 
 def test_concurrent_duplicate_uploads_only_store_one_document(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
 
@@ -713,7 +772,8 @@ def test_concurrent_duplicate_uploads_only_store_one_document(
 
 
 def test_write_manifest_atomically_creates_valid_manifest(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     setup_test_storage(monkeypatch, tmp_path)
 
@@ -727,13 +787,15 @@ def test_write_manifest_atomically_creates_valid_manifest(
 
 
 def test_failed_atomic_manifest_replace_preserves_original_manifest(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     setup_test_storage(monkeypatch, tmp_path)
 
     original = [
         {"id": "original", "filename": "original.txt"}
     ]
+
     updated = [
         {"id": "updated", "filename": "updated.txt"}
     ]
@@ -752,7 +814,8 @@ def test_failed_atomic_manifest_replace_preserves_original_manifest(
 
 
 def test_corrupted_manifest_raises_document_manifest_error(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     setup_test_storage(monkeypatch, tmp_path)
 
@@ -760,6 +823,7 @@ def test_corrupted_manifest_raises_document_manifest_error(
         parents=True,
         exist_ok=True,
     )
+
     document_service.MANIFEST_PATH.write_text(
         "{invalid json",
         encoding="utf-8",
@@ -767,6 +831,7 @@ def test_corrupted_manifest_raises_document_manifest_error(
 
     with pytest.raises(document_service.DocumentManifestError):
         document_service._read_manifest()
+
 
 # --------------------------------------------------
 # DOCUMENT MANIFEST VALIDATION TESTS
@@ -778,6 +843,16 @@ INVALID_MANIFEST_DOCUMENTS = [
     [{"id": "../escape", "filename": "report.txt"}],
     [{"id": "bad id", "filename": "report.txt"}],
     [{"id": 123, "filename": "report.txt"}],
+
+    # Windows-reserved document IDs.
+    [{"id": "CON", "filename": "report.txt"}],
+    [{"id": "PRN", "filename": "report.txt"}],
+    [{"id": "AUX", "filename": "report.txt"}],
+    [{"id": "NUL", "filename": "report.txt"}],
+    [{"id": "COM1", "filename": "report.txt"}],
+    [{"id": "COM9", "filename": "report.txt"}],
+    [{"id": "LPT1", "filename": "report.txt"}],
+    [{"id": "LPT9", "filename": "report.txt"}],
 
     # Duplicate document IDs.
     [
@@ -904,9 +979,7 @@ def test_read_manifest_rejects_invalid_documents(
         encoding="utf-8",
     )
 
-    with pytest.raises(
-        document_service.DocumentManifestError
-    ):
+    with pytest.raises(document_service.DocumentManifestError):
         document_service._read_manifest()
 
 
