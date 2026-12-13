@@ -1,4 +1,5 @@
 
+import hashlib
 import json
 import logging
 import uuid
@@ -16,10 +17,15 @@ from app.core.config import (
 from app.rag.chunker import split_text
 from app.rag.vector_store import add_chunks
 
+
 logger = logging.getLogger(__name__)
 
 MANIFEST_PATH = STORAGE_DIR / "documents.json"
 ALLOWED_EXTENSIONS = {".txt", ".pdf"}
+
+
+class DuplicateDocumentError(ValueError):
+    """Raised when identical document content already exists."""
 
 
 # --------------------------------------------------
@@ -36,9 +42,7 @@ def _read_manifest() -> list[dict]:
         )
 
         if not isinstance(documents, list):
-            raise ValueError(
-                "Invalid document manifest format."
-            )
+            raise ValueError("Invalid document manifest format.")
 
         return documents
 
@@ -61,6 +65,72 @@ def _write_manifest(documents: list[dict]) -> None:
 
 
 # --------------------------------------------------
+# DUPLICATE DOCUMENT PROTECTION
+# --------------------------------------------------
+
+def _calculate_content_hash(content: bytes) -> str:
+    """Return the SHA-256 fingerprint of document bytes."""
+    return hashlib.sha256(content).hexdigest()
+
+
+def _is_duplicate_content(
+    file_content: bytes,
+    documents: list[dict],
+) -> bool:
+    """
+    Check whether identical document content already exists.
+
+    New manifest entries use their stored SHA-256 fingerprint.
+    Older entries without fingerprints are checked against
+    their original uploaded files.
+    """
+
+    incoming_hash = _calculate_content_hash(file_content)
+
+    for document in documents:
+        existing_hash = document.get("content_hash")
+
+        if existing_hash:
+            if existing_hash == incoming_hash:
+                return True
+
+            continue
+
+        # Backward compatibility for older manifest entries.
+        document_id = document.get("id")
+        file_type = document.get("file_type")
+
+        if not document_id or file_type not in {"pdf", "txt"}:
+            continue
+
+        stored_path = (
+            UPLOAD_DIR / f"{document_id}.{file_type}"
+        )
+
+        try:
+            if not stored_path.is_file():
+                continue
+
+            existing_content = stored_path.read_bytes()
+
+            if (
+                _calculate_content_hash(existing_content)
+                == incoming_hash
+            ):
+                return True
+
+        except OSError:
+            logger.warning(
+                "Could not inspect legacy document %s "
+                "for duplicate content.",
+                document_id,
+                exc_info=True,
+            )
+
+    return False
+
+
+# --------------------------------------------------
 # DOCUMENT TEXT EXTRACTION
 # --------------------------------------------------
 
@@ -72,7 +142,6 @@ def _extract_pages(
 
     TXT documents use None as their page number.
     PDF pages are numbered starting from 1.
-
     UTF-8 BOM characters are automatically handled
     when extracting TXT documents.
     """
@@ -115,7 +184,6 @@ def ingest_file(
     Supports both call styles:
 
         ingest_file(filename, file_content)
-
         ingest_file(filename, file_type, file_content)
     """
 
@@ -170,6 +238,19 @@ def ingest_file(
             "File exceeds the maximum upload size."
         )
 
+    # Check for duplicate content before any expensive processing.
+    original_documents = _read_manifest()
+
+    if _is_duplicate_content(
+        file_content,
+        original_documents,
+    ):
+        raise DuplicateDocumentError(
+            "This document has already been uploaded."
+        )
+
+    content_hash = _calculate_content_hash(file_content)
+
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -177,7 +258,6 @@ def ingest_file(
 
     stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
 
-    original_documents = _read_manifest()
     manifest_update_attempted = False
 
     try:
@@ -248,6 +328,7 @@ def ingest_file(
             "file_type": file_type,
             "pages": len(pages),
             "chunks": len(texts),
+            "content_hash": content_hash,
         }
 
         # Add document to manifest.

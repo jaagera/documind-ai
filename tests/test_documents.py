@@ -407,3 +407,244 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
 
     # Original text, metadata and embeddings must survive.
     assert restored_chunks == original_chunks
+def test_duplicate_content_is_rejected_even_with_different_filename(
+    monkeypatch, tmp_path
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    add_attempts = []
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["First chunk"],
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids: add_attempts.append(ids),
+    )
+
+    content = b"This is the same document content."
+
+    first_document = document_service.ingest_file(
+        "original.txt",
+        content,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="already been uploaded",
+    ):
+        document_service.ingest_file(
+            "renamed-copy.txt",
+            content,
+        )
+
+    documents = document_service.list_documents()
+
+    assert len(documents) == 1
+    assert documents[0]["id"] == first_document["id"]
+
+    assert len(add_attempts) == 1
+    assert len(list(upload_dir.iterdir())) == 1
+
+
+def test_duplicate_content_with_same_filename_is_rejected(
+    monkeypatch, tmp_path
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["First chunk"],
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids: None,
+    )
+
+    content = b"Repeated document content."
+
+    document_service.ingest_file(
+        "report.txt",
+        content,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="already been uploaded",
+    ):
+        document_service.ingest_file(
+            "report.txt",
+            content,
+        )
+
+    assert len(document_service.list_documents()) == 1
+
+
+def test_different_content_with_same_filename_is_allowed(
+    monkeypatch, tmp_path
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["First chunk"],
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids: None,
+    )
+
+    first_document = document_service.ingest_file(
+        "report.txt",
+        b"First version of the report.",
+    )
+
+    second_document = document_service.ingest_file(
+        "report.txt",
+        b"Second version of the report.",
+    )
+
+    assert first_document["id"] != second_document["id"]
+
+    documents = document_service.list_documents()
+
+    assert len(documents) == 2
+
+    assert (
+        documents[0]["content_hash"]
+        != documents[1]["content_hash"]
+    )
+
+
+def test_duplicate_legacy_document_without_hash_is_rejected(
+    monkeypatch, tmp_path
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    legacy_document = {
+        "id": "legacy-document-123",
+        "filename": "old-report.txt",
+        "file_type": "txt",
+        "pages": 1,
+        "chunks": 1,
+    }
+
+    original_content = b"Previously uploaded legacy content."
+
+    stored_file = upload_dir / "legacy-document-123.txt"
+    stored_file.write_bytes(original_content)
+
+    document_service._write_manifest([legacy_document])
+
+    split_attempts = []
+    embedding_attempts = []
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: split_attempts.append(text),
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids: embedding_attempts.append(ids),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="already been uploaded",
+    ):
+        document_service.ingest_file(
+            "new-name.txt",
+            original_content,
+        )
+
+    assert document_service.list_documents() == [legacy_document]
+
+    assert split_attempts == []
+    assert embedding_attempts == []
+
+    assert list(upload_dir.iterdir()) == [stored_file]
+
+def test_duplicate_upload_returns_http_409(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import documents as documents_route
+    from app.main import app
+
+    def reject_duplicate(filename, content):
+        raise document_service.DuplicateDocumentError(
+            "This document has already been uploaded."
+        )
+
+    monkeypatch.setattr(
+        documents_route,
+        "ingest_file",
+        reject_duplicate,
+    )
+
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/v1/documents/upload",
+        files={
+            "file": (
+                "duplicate.txt",
+                b"Duplicate document content.",
+                "text/plain",
+            )
+        },
+    )
+
+    assert response.status_code == 409
+
+    assert response.json() == {
+        "detail": "This document has already been uploaded."
+    }
+
+
+def test_invalid_document_upload_returns_http_400(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import documents as documents_route
+    from app.main import app
+
+    def reject_invalid_document(filename, content):
+        raise ValueError("Invalid document content.")
+
+    monkeypatch.setattr(
+        documents_route,
+        "ingest_file",
+        reject_invalid_document,
+    )
+
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/v1/documents/upload",
+        files={
+            "file": (
+                "invalid.txt",
+                b"Invalid document content.",
+                "text/plain",
+            )
+        },
+    )
+
+    assert response.status_code == 400
+
+    assert response.json() == {
+        "detail": "Invalid document content."
+    }
