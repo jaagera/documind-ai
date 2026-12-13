@@ -2,8 +2,12 @@
 import hashlib
 import json
 import logging
+import os
+import tempfile
 import uuid
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 
 from pypdf import PdfReader
 
@@ -23,16 +27,41 @@ logger = logging.getLogger(__name__)
 MANIFEST_PATH = STORAGE_DIR / "documents.json"
 ALLOWED_EXTENSIONS = {".txt", ".pdf"}
 
+_document_operation_lock = RLock()
+
+
+def _synchronized_document_operation(function):
+    """Serialize document operations within this process."""
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        with _document_operation_lock:
+            return function(*args, **kwargs)
+    return wrapper
+
 
 class DuplicateDocumentError(ValueError):
     """Raised when identical document content already exists."""
+
 
 
 # --------------------------------------------------
 # DOCUMENT MANIFEST
 # --------------------------------------------------
 
+class DocumentManifestError(RuntimeError):
+    """Raised when the document manifest cannot be read safely."""
+
+
+@_synchronized_document_operation
 def _read_manifest() -> list[dict]:
+    """
+    Read document records from the manifest.
+
+    Missing manifests represent an empty document collection.
+    Corrupted or unreadable manifests raise an error rather
+    than silently returning an empty collection.
+    """
+
     if not MANIFEST_PATH.exists():
         return []
 
@@ -42,26 +71,93 @@ def _read_manifest() -> list[dict]:
         )
 
         if not isinstance(documents, list):
-            raise ValueError("Invalid document manifest format.")
+            raise ValueError(
+                "Invalid document manifest format."
+            )
 
         return documents
 
-    except (json.JSONDecodeError, OSError, ValueError):
-        logger.exception("Failed to read document manifest.")
-        return []
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        logger.exception(
+            "Failed to read document manifest."
+        )
+
+        raise DocumentManifestError(
+            "The document manifest is corrupted or unreadable."
+        ) from exc
 
 
+@_synchronized_document_operation
 def _write_manifest(documents: list[dict]) -> None:
-    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    """
+    Atomically update the document manifest.
 
-    MANIFEST_PATH.write_text(
-        json.dumps(
-            documents,
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    Writes to a temporary file in the same directory,
+    synchronizes the file, and replaces the original
+    manifest only after the temporary write succeeds.
+    """
+
+    manifest_directory = MANIFEST_PATH.parent
+
+    manifest_directory.mkdir(
+        parents=True,
+        exist_ok=True,
     )
+
+    # Serialize before touching the existing manifest.
+    serialized_documents = json.dumps(
+        documents,
+        indent=2,
+        ensure_ascii=False,
+    )
+
+    temporary_path = None
+
+    try:
+        # Create a temporary file beside the manifest.
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=manifest_directory,
+            prefix=f".{MANIFEST_PATH.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+
+            temporary_path = Path(temporary_file.name)
+
+            temporary_file.write(serialized_documents)
+
+            # Flush Python's buffered data.
+            temporary_file.flush()
+
+            # Request synchronization with the filesystem.
+            os.fsync(temporary_file.fileno())
+
+        # Replace the original only after the temporary
+        # file has been completely written and closed.
+        os.replace(
+            temporary_path,
+            MANIFEST_PATH,
+        )
+
+        logger.info(
+            "Successfully updated document manifest."
+        )
+
+    finally:
+        # Remove temporary files if writing or replacement fails.
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+
+            except OSError:
+                logger.warning(
+                    "Failed to remove temporary manifest file: %s",
+                    temporary_path,
+                    exc_info=True,
+                )
+
 
 
 # --------------------------------------------------
@@ -173,6 +269,7 @@ def _extract_pages(
 # DOCUMENT INGESTION
 # --------------------------------------------------
 
+@_synchronized_document_operation
 def ingest_file(
     filename: str,
     file_type: str | bytes,
@@ -395,6 +492,7 @@ def ingest_file(
 # LIST DOCUMENTS
 # --------------------------------------------------
 
+@_synchronized_document_operation
 def list_documents() -> list[dict]:
     return _read_manifest()
 
@@ -403,6 +501,7 @@ def list_documents() -> list[dict]:
 # DELETE DOCUMENTS WITH RECOVERY
 # --------------------------------------------------
 
+@_synchronized_document_operation
 def remove_document(document_id: str) -> bool:
     """
     Remove a document and its vector chunks.

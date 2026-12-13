@@ -1,4 +1,7 @@
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from app.services import document_service
@@ -648,3 +651,62 @@ def test_invalid_document_upload_returns_http_400(monkeypatch):
     assert response.json() == {
         "detail": "Invalid document content."
     }
+
+
+def test_concurrent_duplicate_uploads_only_store_one_document(
+    monkeypatch, tmp_path
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    content = b"Concurrent duplicate upload content."
+    worker_count = 5
+    barrier = Barrier(worker_count)
+    embedding_attempts = []
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["Concurrent test chunk"],
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids: embedding_attempts.append(ids),
+    )
+
+    def upload_document():
+        barrier.wait(timeout=10)
+
+        try:
+            return document_service.ingest_file(
+                "concurrent.txt",
+                content,
+            )
+        except document_service.DuplicateDocumentError:
+            return "duplicate"
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        results = list(
+            executor.map(
+                lambda _: upload_document(),
+                range(worker_count),
+            )
+        )
+
+    successful_uploads = [
+        result for result in results
+        if isinstance(result, dict)
+    ]
+
+    rejected_uploads = [
+        result for result in results
+        if result == "duplicate"
+    ]
+
+    assert len(successful_uploads) == 1
+    assert len(rejected_uploads) == worker_count - 1
+
+    assert len(document_service.list_documents()) == 1
+    assert len(embedding_attempts) == 1
+    assert len(list(upload_dir.iterdir())) == 1
