@@ -639,3 +639,110 @@ def test_search_hybrid_chunks_rejects_invalid_arguments(
             question,
             top_k=top_k,
         )
+
+
+def test_get_collection_page_uses_default_pagination(monkeypatch):
+    collection = setup_vector_store(
+        monkeypatch,
+        {
+            "ids": ["chunk-1"],
+            "metadatas": [{"document_id": "doc-1"}],
+        },
+    )
+
+    result = vector_store.get_collection_page()
+
+    assert result["ids"] == ["chunk-1"]
+    assert collection.last_get == {
+        "limit": 500,
+        "offset": 0,
+        "include": ["metadatas"],
+    }
+
+
+def test_get_collection_page_uses_custom_pagination(monkeypatch):
+    collection = setup_vector_store(
+        monkeypatch,
+        {
+            "ids": ["chunk-2"],
+            "metadatas": [{"document_id": "doc-2"}],
+        },
+    )
+
+    vector_store.get_collection_page(
+        limit=100,
+        offset=200,
+    )
+
+    assert collection.last_get == {
+        "limit": 100,
+        "offset": 200,
+        "include": ["metadatas"],
+    }
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        0,
+        -1,
+        1.5,
+        True,
+        "100",
+        None,
+    ],
+)
+def test_get_collection_page_rejects_invalid_limit(
+    monkeypatch,
+    limit,
+):
+    setup_vector_store(monkeypatch)
+
+    with pytest.raises(
+        ValueError,
+        match="limit must be a positive integer",
+    ):
+        vector_store.get_collection_page(limit=limit)
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [
+        -1,
+        1.5,
+        True,
+        "100",
+        None,
+    ],
+)
+def test_get_collection_page_rejects_invalid_offset(
+    monkeypatch,
+    offset,
+):
+    setup_vector_store(monkeypatch)
+
+    with pytest.raises(
+        ValueError,
+        match="offset must be a non-negative integer",
+    ):
+        vector_store.get_collection_page(offset=offset)
+
+
+def test_get_collection_page_returns_empty_results(monkeypatch):
+    collection = setup_vector_store(
+        monkeypatch,
+        {
+            "ids": [],
+            "metadatas": [],
+        },
+    )
+
+    result = vector_store.get_collection_page()
+
+    assert result == {
+        "ids": [],
+        "metadatas": [],
+    }
+
+    assert collection.last_get["limit"] == 500
+    assert collection.last_get["offset"] == 0
