@@ -1035,3 +1035,142 @@ def test_manifest_validation_rejects_non_object_record(
 
     with pytest.raises(ValueError):
         document_service._write_manifest(documents)
+
+# --------------------------------------------------
+# DOCUMENT MANIFEST RELIABILITY TESTS
+# --------------------------------------------------
+
+def test_missing_manifest_returns_empty_list(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    assert document_service._read_manifest() == []
+
+
+def test_unreadable_manifest_raises_document_manifest_error(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    document_service.MANIFEST_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    # A directory at the manifest path causes read_text()
+    # to fail with an operating-system error.
+    document_service.MANIFEST_PATH.mkdir()
+
+    with pytest.raises(
+        document_service.DocumentManifestError,
+        match="corrupted or unreadable",
+    ):
+        document_service._read_manifest()
+
+
+def test_failed_atomic_replace_removes_temporary_file(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    original = [
+        {"id": "original", "filename": "original.txt"}
+    ]
+
+    updated = [
+        {"id": "updated", "filename": "updated.txt"}
+    ]
+
+    document_service._write_manifest(original)
+
+    def fail_replace(source, destination):
+        raise OSError("Simulated replacement failure")
+
+    monkeypatch.setattr(
+        document_service.os,
+        "replace",
+        fail_replace,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated replacement failure",
+    ):
+        document_service._write_manifest(updated)
+
+    temporary_files = list(
+        document_service.MANIFEST_PATH.parent.glob(
+            ".documents.json.*.tmp"
+        )
+    )
+
+    assert temporary_files == []
+    assert document_service._read_manifest() == original
+
+
+def test_failed_manifest_fsync_preserves_original_and_cleans_temp(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    original = [
+        {"id": "original", "filename": "original.txt"}
+    ]
+
+    updated = [
+        {"id": "updated", "filename": "updated.txt"}
+    ]
+
+    document_service._write_manifest(original)
+
+    def fail_fsync(file_descriptor):
+        raise OSError("Simulated fsync failure")
+
+    monkeypatch.setattr(
+        document_service.os,
+        "fsync",
+        fail_fsync,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated fsync failure",
+    ):
+        document_service._write_manifest(updated)
+
+    temporary_files = list(
+        document_service.MANIFEST_PATH.parent.glob(
+            ".documents.json.*.tmp"
+        )
+    )
+
+    assert temporary_files == []
+    assert document_service._read_manifest() == original
+
+
+def test_successful_manifest_write_leaves_no_temporary_files(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    documents = [
+        {"id": "doc-1", "filename": "report.txt"},
+        {"id": "doc-2", "filename": "notes.txt"},
+    ]
+
+    document_service._write_manifest(documents)
+
+    temporary_files = list(
+        document_service.MANIFEST_PATH.parent.glob(
+            ".documents.json.*.tmp"
+        )
+    )
+
+    assert temporary_files == []
+    assert document_service._read_manifest() == documents
