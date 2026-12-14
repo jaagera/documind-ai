@@ -672,3 +672,36 @@ def count_chunks() -> int:
 
 def get_collection_count() -> int:
     return count_chunks()
+
+def get_collection_page(
+    limit: int = 500,
+    offset: int = 0,
+) -> dict:
+    """
+    Retrieve one page of vector records without loading embeddings.
+
+    This function is intended for storage inspection and
+    reconciliation, not semantic retrieval.
+    """
+
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or limit < 1
+    ):
+        raise ValueError("limit must be a positive integer.")
+
+    if (
+        not isinstance(offset, int)
+        or isinstance(offset, bool)
+        or offset < 0
+    ):
+        raise ValueError("offset must be a non-negative integer.")
+
+    return _collection.get(
+        limit=limit,
+        offset=offset,
+        include=[
+            "metadatas",
+        ],
+    )
