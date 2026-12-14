@@ -1,6 +1,6 @@
+import ipaddress
 import math
 import os
-import ipaddress
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -83,7 +83,6 @@ def _float_env(name: str, default: str) -> float:
     return parsed
 
 
-
 def _cors_origins_env(
     name: str,
     default: str,
@@ -112,6 +111,10 @@ def _cors_origins_env(
 
         try:
             parsed = urlsplit(origin)
+
+            # Reject an explicitly supplied but empty port.
+            if parsed.netloc.endswith(":"):
+                raise ValueError("Invalid empty port")
 
             hostname = parsed.hostname
 

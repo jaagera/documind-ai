@@ -147,6 +147,7 @@ def test_valid_configuration_import_succeeds():
 
     assert result.returncode == 0, result.stderr
 
+
 @pytest.mark.parametrize(
     "origins,expected",
     [
@@ -218,11 +219,12 @@ def test_valid_cors_origins_are_accepted(origins, expected):
         "https://example.com/path",
         "https://example.com?query=1",
         "https://user:password@example.com",
-	"https://example.com:invalid",
-	"https://example.com:99999",
-	"https://exa mple.com",
-	"https://example.com\\@evil.com",
-	"https://[invalid-ipv6]",
+        "https://example.com:invalid",
+        "https://example.com:99999",
+        "https://exa mple.com",
+        "https://example.com\\@evil.com",
+        "https://[invalid-ipv6]",
+        "https://example.com:",
     ],
 )
 def test_invalid_cors_origins_are_rejected(origins):
