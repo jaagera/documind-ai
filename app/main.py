@@ -1,20 +1,27 @@
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import chat, documents, health
+from app.core.config import (
+    APP_NAME,
+    APP_VERSION,
+    CORS_ORIGINS,
+)
+
 
 app = FastAPI(
-    title="DocuMind AI",
+    title=APP_NAME,
     description=(
         "An intelligent document assistant using Retrieval-Augmented Generation (RAG). "
         "Upload PDF/TXT documents and ask questions grounded in their contents."
     ),
-    version="1.0.0",
+    version=APP_VERSION,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -1,6 +1,9 @@
+import ipaddress
 import math
 import os
+import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -78,6 +81,95 @@ def _float_env(name: str, default: str) -> float:
         )
 
     return parsed
+
+
+def _cors_origins_env(
+    name: str,
+    default: str,
+) -> list[str]:
+    """Read and validate comma-separated CORS origins."""
+    value = os.getenv(name, default)
+
+    origins = [
+        origin.strip()
+        for origin in value.split(",")
+        if origin.strip()
+    ]
+
+    if not origins:
+        raise ValueError(
+            f"{name} must contain at least one valid origin."
+        )
+
+    validated_origins = []
+
+    for origin in origins:
+        if origin == "*" or "\\" in origin:
+            raise ValueError(
+                f"{name} must contain explicit valid origins."
+            )
+
+        try:
+            parsed = urlsplit(origin)
+
+            # Reject an explicitly supplied but empty port.
+            if parsed.netloc.endswith(":"):
+                raise ValueError("Invalid empty port")
+
+            hostname = parsed.hostname
+
+            if parsed.port is not None:
+                if not 1 <= parsed.port <= 65535:
+                    raise ValueError("Invalid port")
+
+            if not hostname:
+                raise ValueError("Missing hostname")
+
+            if any(character.isspace() for character in origin):
+                raise ValueError("Whitespace in origin")
+
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError("Invalid origin structure")
+
+            # Validate IP addresses or DNS hostnames.
+            try:
+                ipaddress.ip_address(hostname)
+            except ValueError:
+                ascii_hostname = hostname.encode("idna").decode("ascii")
+                hostname_labels = ascii_hostname.rstrip(".").split(".")
+
+                if (
+                    len(ascii_hostname) > 254
+                    or not hostname_labels
+                    or any(
+                        not re.fullmatch(
+                            r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?",
+                            label,
+                        )
+                        for label in hostname_labels
+                    )
+                ):
+                    raise ValueError("Invalid hostname")
+
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(
+                f"{name} contains an invalid origin: {origin!r}"
+            ) from exc
+
+        normalized_origin = origin.rstrip("/")
+
+        if normalized_origin not in validated_origins:
+            validated_origins.append(normalized_origin)
+
+    return validated_origins
 
 
 # --------------------------------------------------
@@ -197,4 +289,14 @@ UPLOAD_DIR = Path(
         "UPLOAD_DIR",
         str(STORAGE_DIR / "uploads"),
     )
+)
+
+
+# --------------------------------------------------
+# CORS
+# --------------------------------------------------
+
+CORS_ORIGINS = _cors_origins_env(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173",
 )
