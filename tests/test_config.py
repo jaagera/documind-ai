@@ -146,3 +146,91 @@ def test_valid_configuration_import_succeeds():
     )
 
     assert result.returncode == 0, result.stderr
+
+@pytest.mark.parametrize(
+    "origins,expected",
+    [
+        (
+            "https://example.com",
+            ["https://example.com"],
+        ),
+        (
+            "https://example.com,https://app.example.com",
+            [
+                "https://example.com",
+                "https://app.example.com",
+            ],
+        ),
+        (
+            " https://example.com , https://app.example.com ",
+            [
+                "https://example.com",
+                "https://app.example.com",
+            ],
+        ),
+        (
+            "https://example.com,https://example.com",
+            ["https://example.com"],
+        ),
+        (
+            "https://example.com/,https://app.example.com/",
+            [
+                "https://example.com",
+                "https://app.example.com",
+            ],
+        ),
+    ],
+)
+def test_valid_cors_origins_are_accepted(origins, expected):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from app.core.config import CORS_ORIGINS; "
+                "print(repr(CORS_ORIGINS))"
+            ),
+        ],
+        cwd=PROJECT_ROOT,
+        env={
+            **os.environ,
+            "CORS_ORIGINS": origins,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == repr(expected)
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [
+        "",
+        " , ",
+        "*",
+        "https://example.com,*",
+        "ftp://example.com",
+        "example.com",
+        "https://",
+        "https://example.com/path",
+        "https://example.com?query=1",
+        "https://user:password@example.com",
+	"https://example.com:invalid",
+	"https://example.com:99999",
+	"https://exa mple.com",
+	"https://example.com\\@evil.com",
+	"https://[invalid-ipv6]",
+    ],
+)
+def test_invalid_cors_origins_are_rejected(origins):
+    result = run_config_import(
+        {
+            "CORS_ORIGINS": origins,
+        }
+    )
+
+    assert result.returncode != 0
+    assert "CORS_ORIGINS" in result.stderr
