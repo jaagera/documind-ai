@@ -453,12 +453,23 @@ def ingest_file(
     if not isinstance(filename, str) or not filename.strip():
         raise ValueError("Filename cannot be empty.")
 
-    safe_name = Path(
-        filename.replace("\\", "/")
-    ).name
+    reserved_name = (
+        filename.split(".", 1)[0].rstrip(" .").upper()
+    )
 
-    if not safe_name:
+    if (
+        filename.endswith((" ", "."))
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or any(character in '<>:"/\\|?*' for character in filename)
+        or any(ord(character) < 32 for character in filename)
+        or Path(filename).name != filename
+        or reserved_name in WINDOWS_RESERVED_NAMES
+    ):
         raise ValueError("Invalid filename.")
+
+    safe_name = filename
 
     if isinstance(file_type, bytes) and file_content is None:
         file_content = file_type

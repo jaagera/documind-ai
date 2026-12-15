@@ -1,4 +1,3 @@
-
 import os
 import subprocess
 import sys
@@ -47,6 +46,12 @@ def run_config_import(environment_overrides):
         ("TOP_K", "0"),
         ("TOP_K", "-1"),
         ("TOP_K", "invalid"),
+        ("MAX_PDF_PAGES", "0"),
+        ("MAX_PDF_PAGES", "-1"),
+        ("MAX_PDF_PAGES", "invalid"),
+        ("MAX_EXTRACTED_TEXT_SIZE", "0"),
+        ("MAX_EXTRACTED_TEXT_SIZE", "-1"),
+        ("MAX_EXTRACTED_TEXT_SIZE", "invalid"),
     ],
 )
 def test_invalid_positive_integer_configuration_is_rejected(
@@ -58,12 +63,6 @@ def test_invalid_positive_integer_configuration_is_rejected(
     assert result.returncode != 0
     assert setting in result.stderr
 
-("MAX_PDF_PAGES", "0"),
-("MAX_PDF_PAGES", "-1"),
-("MAX_PDF_PAGES", "invalid"),
-("MAX_EXTRACTED_TEXT_SIZE", "0"),
-("MAX_EXTRACTED_TEXT_SIZE", "-1"),
-("MAX_EXTRACTED_TEXT_SIZE", "invalid"),
 
 @pytest.mark.parametrize(
     "overlap",
@@ -148,8 +147,8 @@ def test_valid_configuration_import_succeeds():
             "MAX_UPLOAD_SIZE": "10485760",
             "TOP_K": "4",
             "MAX_RETRIEVAL_DISTANCE": "0.75",
-	    "MAX_PDF_PAGES": "200",
-	    "MAX_EXTRACTED_TEXT_SIZE": "5242880",
+            "MAX_PDF_PAGES": "200",
+            "MAX_EXTRACTED_TEXT_SIZE": "5242880",
         }
     )
 

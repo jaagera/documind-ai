@@ -1321,3 +1321,91 @@ def test_pdf_within_limits_is_extracted(
     pages = document_service._extract_pages(file_path)
 
     assert pages == [(1, "Safe PDF content")]
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "../report.txt",
+        "..\\report.txt",
+        "folder/report.txt",
+        "folder\\report.txt",
+        "/etc/passwd.txt",
+        "C:\\Users\\report.txt",
+        "CON.txt",
+        "PRN.txt",
+        "AUX.txt",
+        "NUL.pdf",
+        "COM1.txt",
+        "LPT1.pdf",
+        "report?.txt",
+        "report*.txt",
+        "report|name.txt",
+        "report:name.txt",
+        "report<name>.txt",
+        "report.txt.",
+        "report.txt ",
+        "report\x00.txt",
+        "report\n.txt",
+    ],
+)
+def test_unsafe_upload_filenames_are_rejected(
+    filename,
+    tmp_path,
+    monkeypatch,
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    with pytest.raises(ValueError, match="Invalid filename"):
+        document_service.ingest_file(
+            filename,
+            b"Sample document content.",
+        )
+
+    assert not upload_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "report.txt",
+        "research-paper.pdf",
+        "my_document.txt",
+        "Project Notes.txt",
+        "Résumé.pdf",
+    ],
+)
+def test_valid_upload_filenames_are_accepted(
+    filename,
+    tmp_path,
+    monkeypatch,
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["Sample chunk"],
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids: None,
+    )
+
+    if filename.lower().endswith(".pdf"):
+        monkeypatch.setattr(
+            document_service,
+            "_extract_pages",
+            lambda path: [(1, "Sample document content.")],
+        )
+
+    result = document_service.ingest_file(
+        filename,
+        b"Sample document content.",
+    )
+
+    assert result["filename"] == filename
+    assert result["chunks"] == 1
+    assert len(list(upload_dir.iterdir())) == 1
