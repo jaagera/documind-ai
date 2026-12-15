@@ -1,5 +1,7 @@
+import logging
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import MAX_UPLOAD_SIZE
 from app.services.document_service import (
@@ -9,22 +11,27 @@ from app.services.document_service import (
     remove_document,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
 
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload_document(file: UploadFile = File(...)):
     try:
-        # Read only the permitted size plus one byte.
+        # Read at most the permitted size plus one byte.
         content = await file.read(MAX_UPLOAD_SIZE + 1)
 
         if len(content) > MAX_UPLOAD_SIZE:
             raise HTTPException(
-                status_code=413,
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 detail="File exceeds the maximum upload size.",
             )
 
-        document = ingest_file(
+        # Document parsing, embedding and storage are synchronous.
+        # Run them in a worker thread to avoid blocking the event loop.
+        document = await run_in_threadpool(
+            ingest_file,
             file.filename or "uploaded-file",
             content,
         )
@@ -49,11 +56,13 @@ async def upload_document(file: UploadFile = File(...)):
             detail=str(exc),
         ) from exc
 
-    except Exception as exc:
+    except Exception:
+        logger.exception("Unexpected document upload processing failure.")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Document processing failed: {exc}",
-        ) from exc
+            detail="Document processing failed. Please try again.",
+        ) from None
 
     finally:
         await file.close()

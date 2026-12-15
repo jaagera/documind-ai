@@ -233,6 +233,16 @@ MAX_UPLOAD_SIZE = _positive_int_env(
     "10485760",
 )
 
+MAX_PDF_PAGES = _positive_int_env(
+    "MAX_PDF_PAGES",
+    "200",
+)
+
+MAX_EXTRACTED_TEXT_SIZE = _positive_int_env(
+    "MAX_EXTRACTED_TEXT_SIZE",
+    "5242880",
+)
+
 
 # --------------------------------------------------
 # RETRIEVAL
