@@ -16,6 +16,8 @@ from app.core.config import (
     CHUNK_OVERLAP,
     CHUNK_SIZE,
     MAX_UPLOAD_SIZE,
+    MAX_PDF_PAGES,
+    MAX_EXTRACTED_TEXT_SIZE,
     STORAGE_DIR,
     UPLOAD_DIR,
 )
@@ -55,6 +57,10 @@ class DuplicateDocumentError(ValueError):
     """Raised when identical document content already exists."""
 
 
+class DocumentManifestError(RuntimeError):
+    """Raised when the document manifest cannot be read safely."""
+
+
 def _validate_manifest_documents(documents: list[dict]) -> None:
     """
     Validate document manifest records before reading or writing.
@@ -74,7 +80,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
                 f"Document record at index {index} must be an object."
             )
 
-        # Validate document ID.
         document_id = document.get("id")
 
         if (
@@ -85,13 +90,11 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
                 f"Document at index {index} has an invalid ID."
             )
 
-        # Reject Windows-reserved document IDs.
         if document_id.upper() in WINDOWS_RESERVED_NAMES:
             raise ValueError(
                 f"Document at index {index} has a reserved ID."
             )
 
-        # Reject duplicate document IDs.
         if document_id in seen_ids:
             raise ValueError(
                 f"Duplicate document ID: {document_id}"
@@ -99,7 +102,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
 
         seen_ids.add(document_id)
 
-        # Validate filename.
         filename = document.get("filename")
 
         reserved_name = (
@@ -124,7 +126,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
                 f"Document {document_id} has an unsafe filename."
             )
 
-        # Validate filename extension.
         suffix = Path(filename).suffix.lower()
 
         if suffix not in ALLOWED_EXTENSIONS:
@@ -132,7 +133,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
                 f"Document {document_id} has an unsupported filename extension."
             )
 
-        # Validate optional file type.
         if "file_type" in document:
             file_type = document["file_type"]
 
@@ -149,7 +149,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
                     f"Document {document_id} has a mismatched file type."
                 )
 
-        # Validate optional numeric fields.
         for field in ("pages", "chunks"):
             if field in document:
                 value = document[field]
@@ -163,7 +162,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
                         f"Document {document_id} has an invalid {field} value."
                     )
 
-        # Validate optional SHA-256 fingerprint.
         if "content_hash" in document:
             content_hash = document["content_hash"]
 
@@ -179,10 +177,6 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
 # --------------------------------------------------
 # DOCUMENT MANIFEST
 # --------------------------------------------------
-
-class DocumentManifestError(RuntimeError):
-    """Raised when the document manifest cannot be read safely."""
-
 
 @_synchronized_document_operation
 def _read_manifest() -> list[dict]:
@@ -219,12 +213,8 @@ def _read_manifest() -> list[dict]:
 def _write_manifest(documents: list[dict]) -> None:
     """
     Validate and atomically update the document manifest.
-
-    The existing manifest is replaced only after the temporary
-    file has been completely written and synchronized.
     """
 
-    # Validate before creating directories or temporary files.
     _validate_manifest_documents(documents)
 
     manifest_directory = MANIFEST_PATH.parent
@@ -297,10 +287,6 @@ def _is_duplicate_content(
 ) -> bool:
     """
     Check whether identical document content already exists.
-
-    New manifest entries use their stored SHA-256 fingerprint.
-    Legacy entries without fingerprints are checked against
-    their original uploaded files.
     """
 
     incoming_hash = _calculate_content_hash(file_content)
@@ -314,7 +300,6 @@ def _is_duplicate_content(
 
             continue
 
-        # Support legacy records without a file_type field.
         document_id = document.get("id")
         filename = document.get("filename")
 
@@ -355,39 +340,95 @@ def _is_duplicate_content(
 # DOCUMENT TEXT EXTRACTION
 # --------------------------------------------------
 
+def _validate_extracted_text_size(
+    extracted_size: int,
+) -> None:
+    """Reject extracted text exceeding the configured byte limit."""
+
+    if extracted_size > MAX_EXTRACTED_TEXT_SIZE:
+        raise ValueError(
+            "Extracted document text exceeds "
+            "the maximum allowed size."
+        )
+
+
 def _extract_pages(
     path: Path,
 ) -> list[tuple[int | None, str]]:
     """
-    Extract text from TXT and PDF documents.
+    Extract text from TXT and PDF documents safely.
 
     TXT documents use None as their page number.
     PDF pages are numbered starting from 1.
-    UTF-8 BOM characters are automatically handled
-    when extracting TXT documents.
+
+    Enforces extracted-text size limits and PDF page limits.
+    Encrypted PDFs are rejected.
     """
 
     suffix = path.suffix.lower()
 
     if suffix == ".txt":
-        return [
-            (None, path.read_text(encoding="utf-8-sig"))
-        ]
+        content = path.read_text(encoding="utf-8-sig")
+
+        extracted_size = len(content.encode("utf-8"))
+
+        _validate_extracted_text_size(extracted_size)
+
+        return [(None, content)]
 
     if suffix != ".pdf":
         raise ValueError(
             "Only PDF and TXT files are supported."
         )
 
-    reader = PdfReader(str(path))
+    try:
+        reader = PdfReader(str(path))
 
-    return [
-        (page_number, page.extract_text() or "")
+        if reader.is_encrypted:
+            raise ValueError(
+                "Encrypted PDF documents are not supported."
+            )
+
+        page_count = len(reader.pages)
+
+        if page_count > MAX_PDF_PAGES:
+            raise ValueError(
+                "PDF exceeds the maximum allowed page count."
+            )
+
+        pages = []
+        extracted_size = 0
+
         for page_number, page in enumerate(
             reader.pages,
             start=1,
+        ):
+            page_text = page.extract_text() or ""
+
+            extracted_size += len(
+                page_text.encode("utf-8")
+            )
+
+            _validate_extracted_text_size(extracted_size)
+
+            pages.append(
+                (page_number, page_text)
+            )
+
+        return pages
+
+    except ValueError:
+        raise
+
+    except Exception:
+        logger.exception(
+            "PDF extraction failed for %s",
+            path.name,
         )
-    ]
+
+        raise ValueError(
+            "The uploaded PDF could not be processed."
+        ) from None
 
 
 # --------------------------------------------------
@@ -412,7 +453,6 @@ def ingest_file(
     if not isinstance(filename, str) or not filename.strip():
         raise ValueError("Filename cannot be empty.")
 
-    # Normalize Windows and Unix path separators.
     safe_name = Path(
         filename.replace("\\", "/")
     ).name
@@ -420,7 +460,6 @@ def ingest_file(
     if not safe_name:
         raise ValueError("Invalid filename.")
 
-    # Support the original two-argument interface.
     if isinstance(file_type, bytes) and file_content is None:
         file_content = file_type
         file_type = Path(
@@ -460,7 +499,6 @@ def ingest_file(
             "File exceeds the maximum upload size."
         )
 
-    # Check for duplicate content before expensive processing.
     original_documents = _read_manifest()
 
     if _is_duplicate_content(
@@ -483,10 +521,8 @@ def ingest_file(
     manifest_update_attempted = False
 
     try:
-        # Save uploaded document.
         stored_path.write_bytes(file_content)
 
-        # Extract document text.
         pages = _extract_pages(stored_path)
 
         if not pages or not any(
@@ -501,7 +537,6 @@ def ingest_file(
         metadatas = []
         ids = []
 
-        # Split document into chunks.
         for page_number, page_text in pages:
             if not page_text.strip():
                 continue
@@ -537,7 +572,6 @@ def ingest_file(
                 "No readable text found in the uploaded document."
             )
 
-        # Store embeddings and metadata.
         add_chunks(
             texts,
             metadatas,
@@ -553,7 +587,6 @@ def ingest_file(
             "content_hash": content_hash,
         }
 
-        # Add document to manifest.
         updated_documents = [
             *original_documents,
             document,
@@ -569,7 +602,6 @@ def ingest_file(
             document_id,
         )
 
-        # Restore original manifest if its update was attempted.
         if manifest_update_attempted:
             try:
                 _write_manifest(original_documents)
@@ -581,7 +613,6 @@ def ingest_file(
                     document_id,
                 )
 
-        # Remove any partially stored vector chunks.
         try:
             from app.rag.vector_store import delete_document_chunks
 
@@ -593,7 +624,6 @@ def ingest_file(
                 document_id,
             )
 
-        # Remove uploaded file.
         try:
             stored_path.unlink(missing_ok=True)
 
@@ -632,8 +662,8 @@ def remove_document(document_id: str) -> bool:
     Remove a document and its vector chunks.
 
     Supports legacy manifest records without file_type.
-    Preserves the original file, manifest and vector chunks
-    so that recovery can be attempted if deletion fails.
+    Preserves original data so recovery can be attempted
+    if deletion fails.
     """
 
     documents = _read_manifest()
@@ -655,7 +685,6 @@ def remove_document(document_id: str) -> bool:
         restore_document_chunks,
     )
 
-    # Derive the file type from the filename for legacy records.
     file_type = target.get("file_type")
 
     if file_type is None:
@@ -670,14 +699,12 @@ def remove_document(document_id: str) -> bool:
 
     stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
 
-    # Preserve original uploaded file.
     original_file = (
         stored_path.read_bytes()
         if stored_path.exists()
         else None
     )
 
-    # Preserve original vector IDs, text, metadata and embeddings.
     original_chunks = get_document_chunks(document_id)
 
     updated_documents = [
@@ -685,15 +712,11 @@ def remove_document(document_id: str) -> bool:
         if doc["id"] != document_id
     ]
 
-    # Write manifest first.
-    # If this fails, no destructive operation has happened.
     _write_manifest(updated_documents)
 
     try:
-        # Remove uploaded file.
         stored_path.unlink(missing_ok=True)
 
-        # Remove vector chunks.
         delete_document_chunks(document_id)
 
     except Exception:
@@ -703,7 +726,6 @@ def remove_document(document_id: str) -> bool:
             document_id,
         )
 
-        # Restore original uploaded file.
         try:
             if (
                 original_file is not None
@@ -717,7 +739,6 @@ def remove_document(document_id: str) -> bool:
                 document_id,
             )
 
-        # Restore original manifest.
         try:
             _write_manifest(documents)
 
@@ -727,7 +748,6 @@ def remove_document(document_id: str) -> bool:
                 document_id,
             )
 
-        # Restore original vector chunks.
         try:
             restore_document_chunks(original_chunks)
 
@@ -737,7 +757,6 @@ def remove_document(document_id: str) -> bool:
                 document_id,
             )
 
-        # Preserve original deletion exception.
         raise
 
     logger.info(

@@ -1174,3 +1174,150 @@ def test_successful_manifest_write_leaves_no_temporary_files(
 
     assert temporary_files == []
     assert document_service._read_manifest() == documents
+
+
+def test_txt_extracted_text_size_limit_is_enforced(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        document_service,
+        "MAX_EXTRACTED_TEXT_SIZE",
+        5,
+    )
+
+    file_path = tmp_path / "large.txt"
+    file_path.write_text("123456", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        document_service._extract_pages(file_path)
+
+
+def test_pdf_page_limit_is_enforced(
+    monkeypatch,
+    tmp_path,
+):
+    class FakeReader:
+        is_encrypted = False
+        pages = [object(), object(), object()]
+
+    monkeypatch.setattr(
+        document_service,
+        "MAX_PDF_PAGES",
+        2,
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "large.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    with pytest.raises(ValueError, match="maximum allowed page count"):
+        document_service._extract_pages(file_path)
+
+
+def test_pdf_extracted_text_size_limit_is_enforced(
+    monkeypatch,
+    tmp_path,
+):
+    class FakePage:
+        def extract_text(self):
+            return "123456"
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [FakePage()]
+
+    monkeypatch.setattr(
+        document_service,
+        "MAX_EXTRACTED_TEXT_SIZE",
+        5,
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "large.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        document_service._extract_pages(file_path)
+
+
+def test_encrypted_pdf_is_rejected(
+    monkeypatch,
+    tmp_path,
+):
+    class FakeReader:
+        is_encrypted = True
+        pages = []
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "encrypted.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    with pytest.raises(ValueError, match="Encrypted PDF"):
+        document_service._extract_pages(file_path)
+
+
+def test_malformed_pdf_returns_safe_error(
+    monkeypatch,
+    tmp_path,
+):
+    def fail_reader(path):
+        raise RuntimeError("Internal parser details")
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        fail_reader,
+    )
+
+    file_path = tmp_path / "malformed.pdf"
+    file_path.write_bytes(b"not a real PDF")
+
+    with pytest.raises(
+        ValueError,
+        match="uploaded PDF could not be processed",
+    ) as error:
+        document_service._extract_pages(file_path)
+
+    assert "Internal parser details" not in str(error.value)
+
+
+def test_pdf_within_limits_is_extracted(
+    monkeypatch,
+    tmp_path,
+):
+    class FakePage:
+        def extract_text(self):
+            return "Safe PDF content"
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [FakePage()]
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "valid.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    pages = document_service._extract_pages(file_path)
+
+    assert pages == [(1, "Safe PDF content")]
