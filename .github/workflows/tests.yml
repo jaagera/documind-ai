@@ -1,4 +1,3 @@
-
 name: DocuMind AI Tests
 
 on:
@@ -21,7 +20,7 @@ jobs:
 
     env:
       GEMINI_API_KEY: ci-placeholder-not-a-real-key
-      CHROMA_DIR: ${{ runner.temp }}/chroma_db
+      CHROMA_DIR: /tmp/documind-chroma
 
     steps:
       - name: Checkout repository
