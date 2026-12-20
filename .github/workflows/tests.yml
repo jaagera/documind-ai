@@ -18,8 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
-    env:
+        env:
       GEMINI_API_KEY: ci-placeholder-not-a-real-key
+      JWT_SECRET_KEY: ci-only-test-secret-key-do-not-use-in-production-123456
+      JWT_ALGORITHM: HS256
       CHROMA_DIR: /tmp/documind-chroma
 
     steps:
