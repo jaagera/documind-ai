@@ -23,6 +23,7 @@ jobs:
       GEMINI_API_KEY: ci-placeholder-not-a-real-key
       JWT_SECRET_KEY: ci-only-test-secret-key-do-not-use-in-production-123456
       JWT_ALGORITHM: HS256
+      DATABASE_URL: postgresql+psycopg://ci_user:ci_password@127.0.0.1:5432/documind_ci
       CHROMA_DIR: /tmp/documind-chroma
 
     steps:
@@ -44,3 +45,4 @@ jobs:
       - name: Run test suite
         run: |
           python -m pytest -v
+
