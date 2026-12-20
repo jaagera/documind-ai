@@ -60,7 +60,6 @@ def _inspect_uploaded_files(
     """Compare manifest documents with physical uploaded files."""
 
     upload_dir = document_service.UPLOAD_DIR
-
     actual_files = {}
 
     if upload_dir.exists():
@@ -71,10 +70,7 @@ def _inspect_uploaded_files(
             if path.suffix.lower() not in {".pdf", ".txt"}:
                 continue
 
-            actual_files.setdefault(
-                path.stem,
-                [],
-            ).append(path)
+            actual_files.setdefault(path.stem, []).append(path)
 
     for document_id, document in manifest_by_id.items():
         file_type = _document_file_type(document)
@@ -91,10 +87,7 @@ def _inspect_uploaded_files(
                 document_id,
             )
 
-        matching_files = actual_files.get(
-            document_id,
-            [],
-        )
+        matching_files = actual_files.get(document_id, [])
 
         if len(matching_files) > 1:
             _add_issue(
@@ -161,7 +154,6 @@ def _inspect_vector_records(
 
         for index, chunk_id in enumerate(ids):
             metadata = metadatas[index]
-
             total_records += 1
 
             if not isinstance(metadata, dict):
@@ -197,8 +189,7 @@ def _inspect_vector_records(
                 )
                 continue
 
-            vector_counts[document_id] += 1
-
+            # Validate the chunk index before counting this chunk.
             chunk_index = metadata.get("chunk_index")
 
             if (
@@ -213,6 +204,47 @@ def _inspect_vector_records(
                     document_id,
                 )
                 continue
+
+            # Verify vector ownership against manifest ownership.
+            expected_owner = manifest_by_id[document_id].get("user_id")
+            actual_owner = metadata.get("user_id")
+
+            if expected_owner is None:
+                if actual_owner is not None:
+                    _add_issue(
+                        issues,
+                        "ownership_mismatch",
+                        (
+                            f"Legacy document chunk {chunk_id} "
+                            "unexpectedly contains an owner."
+                        ),
+                        document_id,
+                    )
+
+            elif actual_owner is None:
+                _add_issue(
+                    issues,
+                    "missing_chunk_owner",
+                    (
+                        f"Chunk {chunk_id} is missing its "
+                        "document owner."
+                    ),
+                    document_id,
+                )
+
+            elif actual_owner != expected_owner:
+                _add_issue(
+                    issues,
+                    "ownership_mismatch",
+                    (
+                        f"Chunk {chunk_id} does not belong to "
+                        "the owner recorded in the manifest."
+                    ),
+                    document_id,
+                )
+
+            # Count each validly identified chunk exactly once.
+            vector_counts[document_id] += 1
 
             if chunk_index in chunk_indexes[document_id]:
                 _add_issue(
@@ -289,9 +321,7 @@ def reconcile_storage() -> dict:
 
     issues = []
 
-    # 1. Read and validate the manifest.
-    # Access through the module so tests and runtime configuration
-    # can replace the manifest reader safely.
+    # 1. Read the manifest.
     documents = document_service._read_manifest()
 
     manifest_by_id = {
@@ -305,7 +335,7 @@ def reconcile_storage() -> dict:
         issues,
     )
 
-    # 3. Inspect Chroma records.
+    # 3. Inspect Chroma vector records.
     vector_result = _inspect_vector_records(
         manifest_by_id,
         issues,
@@ -321,10 +351,7 @@ def reconcile_storage() -> dict:
         if expected_chunks is None:
             continue
 
-        actual_chunks = vector_counts.get(
-            document_id,
-            0,
-        )
+        actual_chunks = vector_counts.get(document_id, 0)
 
         if actual_chunks < expected_chunks:
             _add_issue(
@@ -348,11 +375,7 @@ def reconcile_storage() -> dict:
                 document_id,
             )
 
-        actual_indexes = chunk_indexes.get(
-            document_id,
-            [],
-        )
-
+        actual_indexes = chunk_indexes.get(document_id, [])
         expected_indexes = list(range(expected_chunks))
 
         if actual_indexes != expected_indexes:

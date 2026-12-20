@@ -61,12 +61,24 @@ class DocumentManifestError(RuntimeError):
     """Raised when the document manifest cannot be read safely."""
 
 
+def _validate_user_id(user_id: str) -> str:
+    """Validate and normalize an authenticated user's UUID."""
+
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("A valid user ID is required.")
+
+    try:
+        return str(uuid.UUID(user_id))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("A valid user ID is required.") from None
+
+
 def _validate_manifest_documents(documents: list[dict]) -> None:
     """
     Validate document manifest records before reading or writing.
 
-    Supports legacy records containing only id and filename.
-    Optional fields are validated whenever they are present.
+    Supports legacy records without user_id, file_type or content_hash.
+    Legacy documents without user_id remain unowned.
     """
 
     if not isinstance(documents, list):
@@ -96,11 +108,25 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
             )
 
         if document_id in seen_ids:
-            raise ValueError(
-                f"Duplicate document ID: {document_id}"
-            )
+            raise ValueError(f"Duplicate document ID: {document_id}")
 
         seen_ids.add(document_id)
+
+        # Missing or null user_id is permitted only for legacy records.
+        owner_id = document.get("user_id")
+
+        if owner_id is not None:
+            try:
+                normalized_owner_id = _validate_user_id(owner_id)
+            except ValueError:
+                raise ValueError(
+                    f"Document {document_id} has an invalid user ID."
+                ) from None
+
+            if normalized_owner_id != owner_id:
+                raise ValueError(
+                    f"Document {document_id} has a non-normalized user ID."
+                )
 
         filename = document.get("filename")
 
@@ -180,12 +206,7 @@ def _validate_manifest_documents(documents: list[dict]) -> None:
 
 @_synchronized_document_operation
 def _read_manifest() -> list[dict]:
-    """
-    Read and validate document records from the manifest.
-
-    Missing manifests represent an empty document collection.
-    Corrupted, invalid or unreadable manifests raise an error.
-    """
+    """Read and validate document records from the manifest."""
 
     if not MANIFEST_PATH.exists():
         return []
@@ -196,7 +217,6 @@ def _read_manifest() -> list[dict]:
         )
 
         _validate_manifest_documents(documents)
-
         return documents
 
     except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
@@ -211,18 +231,12 @@ def _read_manifest() -> list[dict]:
 
 @_synchronized_document_operation
 def _write_manifest(documents: list[dict]) -> None:
-    """
-    Validate and atomically update the document manifest.
-    """
+    """Validate and atomically update the document manifest."""
 
     _validate_manifest_documents(documents)
 
     manifest_directory = MANIFEST_PATH.parent
-
-    manifest_directory.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    manifest_directory.mkdir(parents=True, exist_ok=True)
 
     serialized_documents = json.dumps(
         documents,
@@ -246,23 +260,16 @@ def _write_manifest(documents: list[dict]) -> None:
 
             temporary_file.write(serialized_documents)
             temporary_file.flush()
-
             os.fsync(temporary_file.fileno())
 
-        os.replace(
-            temporary_path,
-            MANIFEST_PATH,
-        )
+        os.replace(temporary_path, MANIFEST_PATH)
 
-        logger.info(
-            "Successfully updated document manifest."
-        )
+        logger.info("Successfully updated document manifest.")
 
     finally:
         if temporary_path is not None:
             try:
                 temporary_path.unlink(missing_ok=True)
-
             except OSError:
                 logger.warning(
                     "Failed to remove temporary manifest file: %s",
@@ -284,20 +291,22 @@ def _calculate_content_hash(content: bytes) -> str:
 def _is_duplicate_content(
     file_content: bytes,
     documents: list[dict],
+    user_id: str,
 ) -> bool:
-    """
-    Check whether identical document content already exists.
-    """
+    """Check for identical content belonging to the same user only."""
 
     incoming_hash = _calculate_content_hash(file_content)
 
     for document in documents:
+        # Never compare against another user's or an unowned legacy document.
+        if document.get("user_id") != user_id:
+            continue
+
         existing_hash = document.get("content_hash")
 
         if existing_hash:
             if existing_hash == incoming_hash:
                 return True
-
             continue
 
         document_id = document.get("id")
@@ -340,9 +349,7 @@ def _is_duplicate_content(
 # DOCUMENT TEXT EXTRACTION
 # --------------------------------------------------
 
-def _validate_extracted_text_size(
-    extracted_size: int,
-) -> None:
+def _validate_extracted_text_size(extracted_size: int) -> None:
     """Reject extracted text exceeding the configured byte limit."""
 
     if extracted_size > MAX_EXTRACTED_TEXT_SIZE:
@@ -352,17 +359,12 @@ def _validate_extracted_text_size(
         )
 
 
-def _extract_pages(
-    path: Path,
-) -> list[tuple[int | None, str]]:
+def _extract_pages(path: Path) -> list[tuple[int | None, str]]:
     """
     Extract text from TXT and PDF documents safely.
 
     TXT documents use None as their page number.
     PDF pages are numbered starting from 1.
-
-    Enforces extracted-text size limits and PDF page limits.
-    Encrypted PDFs are rejected.
     """
 
     suffix = path.suffix.lower()
@@ -371,15 +373,12 @@ def _extract_pages(
         content = path.read_text(encoding="utf-8-sig")
 
         extracted_size = len(content.encode("utf-8"))
-
         _validate_extracted_text_size(extracted_size)
 
         return [(None, content)]
 
     if suffix != ".pdf":
-        raise ValueError(
-            "Only PDF and TXT files are supported."
-        )
+        raise ValueError("Only PDF and TXT files are supported.")
 
     try:
         reader = PdfReader(str(path))
@@ -399,21 +398,13 @@ def _extract_pages(
         pages = []
         extracted_size = 0
 
-        for page_number, page in enumerate(
-            reader.pages,
-            start=1,
-        ):
+        for page_number, page in enumerate(reader.pages, start=1):
             page_text = page.extract_text() or ""
 
-            extracted_size += len(
-                page_text.encode("utf-8")
-            )
-
+            extracted_size += len(page_text.encode("utf-8"))
             _validate_extracted_text_size(extracted_size)
 
-            pages.append(
-                (page_number, page_text)
-            )
+            pages.append((page_number, page_text))
 
         return pages
 
@@ -440,22 +431,24 @@ def ingest_file(
     filename: str,
     file_type: str | bytes,
     file_content: bytes | None = None,
+    *,
+    user_id: str,
 ) -> dict:
     """
     Save, process and index an uploaded document.
 
     Supports both call styles:
 
-        ingest_file(filename, file_content)
-        ingest_file(filename, file_type, file_content)
+        ingest_file(filename, file_content, user_id=...)
+        ingest_file(filename, file_type, file_content, user_id=...)
     """
+
+    user_id = _validate_user_id(user_id)
 
     if not isinstance(filename, str) or not filename.strip():
         raise ValueError("Filename cannot be empty.")
 
-    reserved_name = (
-        filename.split(".", 1)[0].rstrip(" .").upper()
-    )
+    reserved_name = filename.split(".", 1)[0].rstrip(" .").upper()
 
     if (
         filename.endswith((" ", "."))
@@ -473,9 +466,7 @@ def ingest_file(
 
     if isinstance(file_type, bytes) and file_content is None:
         file_content = file_type
-        file_type = Path(
-            safe_name
-        ).suffix.lower().lstrip(".")
+        file_type = Path(safe_name).suffix.lower().lstrip(".")
 
     if not isinstance(file_type, str):
         raise ValueError("File type must be a string.")
@@ -483,21 +474,15 @@ def ingest_file(
     file_type = file_type.lower().lstrip(".")
 
     if file_type not in {"pdf", "txt"}:
-        raise ValueError(
-            "Only PDF and TXT files are supported."
-        )
+        raise ValueError("Only PDF and TXT files are supported.")
 
     suffix = Path(safe_name).suffix.lower()
 
     if suffix not in ALLOWED_EXTENSIONS:
-        raise ValueError(
-            "Only PDF and TXT files are supported."
-        )
+        raise ValueError("Only PDF and TXT files are supported.")
 
     if suffix != f".{file_type}":
-        raise ValueError(
-            "Filename extension does not match file type."
-        )
+        raise ValueError("Filename extension does not match file type.")
 
     if not isinstance(file_content, bytes):
         raise ValueError("File content must be bytes.")
@@ -506,15 +491,14 @@ def ingest_file(
         raise ValueError("The uploaded file is empty.")
 
     if len(file_content) > MAX_UPLOAD_SIZE:
-        raise ValueError(
-            "File exceeds the maximum upload size."
-        )
+        raise ValueError("File exceeds the maximum upload size.")
 
     original_documents = _read_manifest()
 
     if _is_duplicate_content(
         file_content,
         original_documents,
+        user_id,
     ):
         raise DuplicateDocumentError(
             "This document has already been uploaded."
@@ -526,7 +510,6 @@ def ingest_file(
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
     document_id = str(uuid.uuid4())
-
     stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
 
     manifest_update_attempted = False
@@ -537,8 +520,7 @@ def ingest_file(
         pages = _extract_pages(stored_path)
 
         if not pages or not any(
-            page_text.strip()
-            for _, page_text in pages
+            page_text.strip() for _, page_text in pages
         ):
             raise ValueError(
                 "No readable text found in the uploaded document."
@@ -562,15 +544,13 @@ def ingest_file(
                 chunk_index = len(texts)
 
                 texts.append(chunk)
-
-                ids.append(
-                    f"{document_id}_{chunk_index}"
-                )
+                ids.append(f"{document_id}_{chunk_index}")
 
                 metadata = {
                     "document_id": document_id,
                     "filename": safe_name,
                     "chunk_index": chunk_index,
+                    "user_id": user_id,
                 }
 
                 if page_number is not None:
@@ -583,10 +563,12 @@ def ingest_file(
                 "No readable text found in the uploaded document."
             )
 
+        # Ownership is attached to every new Chroma chunk.
         add_chunks(
             texts,
             metadatas,
             ids,
+            user_id=user_id,
         )
 
         document = {
@@ -596,6 +578,7 @@ def ingest_file(
             "pages": len(pages),
             "chunks": len(texts),
             "content_hash": content_hash,
+            "user_id": user_id,
         }
 
         updated_documents = [
@@ -604,7 +587,6 @@ def ingest_file(
         ]
 
         manifest_update_attempted = True
-
         _write_manifest(updated_documents)
 
     except Exception:
@@ -616,7 +598,6 @@ def ingest_file(
         if manifest_update_attempted:
             try:
                 _write_manifest(original_documents)
-
             except Exception:
                 logger.exception(
                     "Failed to restore manifest after ingestion "
@@ -627,7 +608,10 @@ def ingest_file(
         try:
             from app.rag.vector_store import delete_document_chunks
 
-            delete_document_chunks(document_id)
+            delete_document_chunks(
+                document_id,
+                user_id=user_id,
+            )
 
         except Exception:
             logger.exception(
@@ -637,7 +621,6 @@ def ingest_file(
 
         try:
             stored_path.unlink(missing_ok=True)
-
         except Exception:
             logger.exception(
                 "Failed to remove uploaded file for document %s",
@@ -647,8 +630,9 @@ def ingest_file(
         raise
 
     logger.info(
-        "Successfully ingested document %s",
+        "Successfully ingested document %s for user %s",
         document_id,
+        user_id,
     )
 
     return document
@@ -659,8 +643,18 @@ def ingest_file(
 # --------------------------------------------------
 
 @_synchronized_document_operation
-def list_documents() -> list[dict]:
-    return _read_manifest()
+def list_documents(*, user_id: str) -> list[dict]:
+    """Return only documents owned by the authenticated user."""
+
+    user_id = _validate_user_id(user_id)
+
+    documents = _read_manifest()
+
+    return [
+        document
+        for document in documents
+        if document.get("user_id") == user_id
+    ]
 
 
 # --------------------------------------------------
@@ -668,14 +662,19 @@ def list_documents() -> list[dict]:
 # --------------------------------------------------
 
 @_synchronized_document_operation
-def remove_document(document_id: str) -> bool:
+def remove_document(
+    document_id: str,
+    *,
+    user_id: str,
+) -> bool:
     """
-    Remove a document and its vector chunks.
+    Remove only a document belonging to the authenticated user.
 
-    Supports legacy manifest records without file_type.
-    Preserves original data so recovery can be attempted
-    if deletion fails.
+    Returns False for missing documents and documents belonging
+    to another user, preventing document-existence disclosure.
     """
+
+    user_id = _validate_user_id(user_id)
 
     documents = _read_manifest()
 
@@ -683,6 +682,7 @@ def remove_document(document_id: str) -> bool:
         (
             doc for doc in documents
             if doc["id"] == document_id
+            and doc.get("user_id") == user_id
         ),
         None,
     )
@@ -716,11 +716,18 @@ def remove_document(document_id: str) -> bool:
         else None
     )
 
-    original_chunks = get_document_chunks(document_id)
+    # Retrieve only this user's chunks for rollback.
+    original_chunks = get_document_chunks(
+        document_id,
+        user_id=user_id,
+    )
 
     updated_documents = [
         doc for doc in documents
-        if doc["id"] != document_id
+        if not (
+            doc["id"] == document_id
+            and doc.get("user_id") == user_id
+        )
     ]
 
     _write_manifest(updated_documents)
@@ -728,7 +735,10 @@ def remove_document(document_id: str) -> bool:
     try:
         stored_path.unlink(missing_ok=True)
 
-        delete_document_chunks(document_id)
+        delete_document_chunks(
+            document_id,
+            user_id=user_id,
+        )
 
     except Exception:
         logger.exception(
@@ -752,7 +762,6 @@ def remove_document(document_id: str) -> bool:
 
         try:
             _write_manifest(documents)
-
         except Exception:
             logger.exception(
                 "Failed to restore manifest for %s",
@@ -760,8 +769,10 @@ def remove_document(document_id: str) -> bool:
             )
 
         try:
-            restore_document_chunks(original_chunks)
-
+            restore_document_chunks(
+                original_chunks,
+                user_id=user_id,
+            )
         except Exception:
             logger.exception(
                 "Failed to restore vector chunks for %s",
@@ -771,8 +782,9 @@ def remove_document(document_id: str) -> bool:
         raise
 
     logger.info(
-        "Successfully removed document %s",
+        "Successfully removed document %s for user %s",
         document_id,
+        user_id,
     )
 
     return True

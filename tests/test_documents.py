@@ -1,11 +1,20 @@
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 
 import pytest
 
 from app.services import document_service
 
+
+TEST_USER_ID = "00000000-0000-4000-8000-000000000001"
+OTHER_USER_ID = "00000000-0000-4000-8000-000000000002"
+
+
+# --------------------------------------------------
+# TEST STORAGE SETUP
+# --------------------------------------------------
 
 def setup_test_storage(monkeypatch, tmp_path):
     """Give each test its own temporary storage."""
@@ -23,33 +32,231 @@ def setup_test_storage(monkeypatch, tmp_path):
     return upload_dir
 
 
+# --------------------------------------------------
+# DOCUMENT EXTRACTION TESTS
+# --------------------------------------------------
+
 def test_extract_text_file(tmp_path):
     file_path = tmp_path / "sample.txt"
-    file_path.write_text("Hello DocuMind AI!", encoding="utf-8")
+    file_path.write_text(
+        "Hello DocuMind AI!",
+        encoding="utf-8",
+    )
 
     pages = document_service._extract_pages(file_path)
 
     assert pages == [(None, "Hello DocuMind AI!")]
 
 
+def test_txt_extracted_text_size_limit_is_enforced(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        document_service,
+        "MAX_EXTRACTED_TEXT_SIZE",
+        5,
+    )
+
+    file_path = tmp_path / "large.txt"
+    file_path.write_text("123456", encoding="utf-8")
+
+    with pytest.raises(
+        ValueError,
+        match="maximum allowed size",
+    ):
+        document_service._extract_pages(file_path)
+
+
+def test_pdf_page_limit_is_enforced(
+    monkeypatch,
+    tmp_path,
+):
+    class FakeReader:
+        is_encrypted = False
+        pages = [object(), object(), object()]
+
+    monkeypatch.setattr(
+        document_service,
+        "MAX_PDF_PAGES",
+        2,
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "large.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    with pytest.raises(
+        ValueError,
+        match="maximum allowed page count",
+    ):
+        document_service._extract_pages(file_path)
+
+
+def test_pdf_extracted_text_size_limit_is_enforced(
+    monkeypatch,
+    tmp_path,
+):
+    class FakePage:
+        def extract_text(self):
+            return "123456"
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [FakePage()]
+
+    monkeypatch.setattr(
+        document_service,
+        "MAX_EXTRACTED_TEXT_SIZE",
+        5,
+    )
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "large.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    with pytest.raises(
+        ValueError,
+        match="maximum allowed size",
+    ):
+        document_service._extract_pages(file_path)
+
+
+def test_encrypted_pdf_is_rejected(
+    monkeypatch,
+    tmp_path,
+):
+    class FakeReader:
+        is_encrypted = True
+        pages = []
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "encrypted.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    with pytest.raises(
+        ValueError,
+        match="Encrypted PDF",
+    ):
+        document_service._extract_pages(file_path)
+
+
+def test_malformed_pdf_returns_safe_error(
+    monkeypatch,
+    tmp_path,
+):
+    def fail_reader(path):
+        raise RuntimeError("Internal parser details")
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        fail_reader,
+    )
+
+    file_path = tmp_path / "malformed.pdf"
+    file_path.write_bytes(b"not a real PDF")
+
+    with pytest.raises(
+        ValueError,
+        match="uploaded PDF could not be processed",
+    ) as error:
+        document_service._extract_pages(file_path)
+
+    assert "Internal parser details" not in str(error.value)
+
+
+def test_pdf_within_limits_is_extracted(
+    monkeypatch,
+    tmp_path,
+):
+    class FakePage:
+        def extract_text(self):
+            return "Safe PDF content"
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [FakePage()]
+
+    monkeypatch.setattr(
+        document_service,
+        "PdfReader",
+        lambda path: FakeReader(),
+    )
+
+    file_path = tmp_path / "valid.pdf"
+    file_path.write_bytes(b"fake pdf")
+
+    pages = document_service._extract_pages(file_path)
+
+    assert pages == [(1, "Safe PDF content")]
+
+
+# --------------------------------------------------
+# BASIC DOCUMENT INGESTION TESTS
+# --------------------------------------------------
+
 def test_unsupported_file_is_rejected():
-    with pytest.raises(ValueError, match="Only PDF and TXT"):
-        document_service.ingest_file("image.png", b"some content")
+    with pytest.raises(
+        ValueError,
+        match="Only PDF and TXT",
+    ):
+        document_service.ingest_file(
+            "image.png",
+            b"some content",
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_empty_upload_is_rejected():
-    with pytest.raises(ValueError, match="uploaded file is empty"):
-        document_service.ingest_file("sample.txt", b"")
+    with pytest.raises(
+        ValueError,
+        match="uploaded file is empty",
+    ):
+        document_service.ingest_file(
+            "sample.txt",
+            b"",
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_upload_size_limit_is_enforced(monkeypatch):
-    monkeypatch.setattr(document_service, "MAX_UPLOAD_SIZE", 4)
+    monkeypatch.setattr(
+        document_service,
+        "MAX_UPLOAD_SIZE",
+        4,
+    )
 
-    with pytest.raises(ValueError, match="File exceeds"):
-        document_service.ingest_file("sample.txt", b"12345")
+    with pytest.raises(
+        ValueError,
+        match="File exceeds",
+    ):
+        document_service.ingest_file(
+            "sample.txt",
+            b"12345",
+            user_id=TEST_USER_ID,
+        )
 
 
-def test_successful_document_ingestion(monkeypatch, tmp_path):
+def test_successful_document_ingestion(
+    monkeypatch,
+    tmp_path,
+):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
 
     captured = {}
@@ -57,19 +264,34 @@ def test_successful_document_ingestion(monkeypatch, tmp_path):
     monkeypatch.setattr(
         document_service,
         "split_text",
-        lambda text, size, overlap: ["First chunk", "Second chunk"],
+        lambda text, size, overlap: [
+            "First chunk",
+            "Second chunk",
+        ],
     )
 
-    def fake_add_chunks(texts, metadatas, ids):
+    def fake_add_chunks(
+        texts,
+        metadatas,
+        ids,
+        *,
+        user_id,
+    ):
         captured["texts"] = texts
         captured["metadatas"] = metadatas
         captured["ids"] = ids
+        captured["user_id"] = user_id
 
-    monkeypatch.setattr(document_service, "add_chunks", fake_add_chunks)
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        fake_add_chunks,
+    )
 
     result = document_service.ingest_file(
         "sample.txt",
         b"This is a sample document.",
+        user_id=TEST_USER_ID,
     )
 
     assert result["filename"] == "sample.txt"
@@ -77,13 +299,20 @@ def test_successful_document_ingestion(monkeypatch, tmp_path):
     assert result["pages"] == 1
     assert result["chunks"] == 2
 
-    assert captured["texts"] == ["First chunk", "Second chunk"]
+    assert captured["texts"] == [
+        "First chunk",
+        "Second chunk",
+    ]
     assert len(captured["metadatas"]) == 2
     assert len(captured["ids"]) == 2
+    assert captured["user_id"] == TEST_USER_ID
 
     assert (upload_dir / f'{result["id"]}.txt').exists()
 
-    documents = document_service.list_documents()
+    documents = document_service.list_documents(
+        user_id=TEST_USER_ID
+    )
+
     assert len(documents) == 1
     assert documents[0]["id"] == result["id"]
 
@@ -100,11 +329,22 @@ def test_document_without_readable_text_is_rejected(
         lambda text, size, overlap: [],
     )
 
-    with pytest.raises(ValueError, match="No readable text"):
-        document_service.ingest_file("empty.txt", b"   ")
+    with pytest.raises(
+        ValueError,
+        match="No readable text",
+    ):
+        document_service.ingest_file(
+            "empty.txt",
+            b"   ",
+            user_id=TEST_USER_ID,
+        )
 
     assert list(upload_dir.iterdir()) == []
 
+
+# --------------------------------------------------
+# DOCUMENT INGESTION ROLLBACK TESTS
+# --------------------------------------------------
 
 def test_failed_manifest_write_rolls_back_document_and_chunks(
     monkeypatch,
@@ -120,10 +360,20 @@ def test_failed_manifest_write_rolls_back_document_and_chunks(
         lambda text, size, overlap: ["First chunk"],
     )
 
-    def fake_add_chunks(texts, metadatas, ids):
+    def fake_add_chunks(
+        texts,
+        metadatas,
+        ids,
+        *,
+        user_id,
+    ):
         assert texts == ["First chunk"]
 
-    def fake_delete_chunks(document_id):
+    def fake_delete_chunks(
+        document_id,
+        *,
+        user_id=None,
+    ):
         deleted_documents.append(document_id)
 
     def fail_manifest_write(documents):
@@ -146,15 +396,21 @@ def test_failed_manifest_write_rolls_back_document_and_chunks(
         fail_manifest_write,
     )
 
-    with pytest.raises(OSError, match="Simulated manifest write failure"):
+    with pytest.raises(
+        OSError,
+        match="Simulated manifest write failure",
+    ):
         document_service.ingest_file(
             "sample.txt",
             b"This is a sample document.",
+            user_id=TEST_USER_ID,
         )
 
     assert len(deleted_documents) == 1
     assert list(upload_dir.iterdir()) == []
-    assert document_service.list_documents() == []
+    assert document_service.list_documents(
+        user_id=TEST_USER_ID
+    ) == []
 
 
 def test_failed_vector_cleanup_still_removes_uploaded_file(
@@ -174,10 +430,14 @@ def test_failed_vector_cleanup_still_removes_uploaded_file(
     monkeypatch.setattr(
         document_service,
         "add_chunks",
-        lambda texts, metadatas, ids: None,
+        lambda texts, metadatas, ids, *, user_id: None,
     )
 
-    def fail_vector_deletion(document_id):
+    def fail_vector_deletion(
+        document_id,
+        *,
+        user_id=None,
+    ):
         deletion_attempts.append(document_id)
         raise RuntimeError("Simulated vector deletion failure")
 
@@ -202,12 +462,19 @@ def test_failed_vector_cleanup_still_removes_uploaded_file(
         document_service.ingest_file(
             "sample.txt",
             b"This is a sample document.",
+            user_id=TEST_USER_ID,
         )
 
     assert len(deletion_attempts) == 1
     assert list(upload_dir.iterdir()) == []
-    assert document_service.list_documents() == []
+    assert document_service.list_documents(
+        user_id=TEST_USER_ID
+    ) == []
 
+
+# --------------------------------------------------
+# DOCUMENT DELETION ROLLBACK TESTS
+# --------------------------------------------------
 
 def test_failed_manifest_write_preserves_document_during_deletion(
     monkeypatch,
@@ -218,6 +485,7 @@ def test_failed_manifest_write_preserves_document_during_deletion(
 
     document = {
         "id": "test-document-123",
+        "user_id": TEST_USER_ID,
         "filename": "sample.txt",
         "file_type": "txt",
         "pages": 1,
@@ -225,13 +493,20 @@ def test_failed_manifest_write_preserves_document_during_deletion(
     }
 
     stored_file = upload_dir / "test-document-123.txt"
-    stored_file.write_text("Sample content", encoding="utf-8")
+    stored_file.write_text(
+        "Sample content",
+        encoding="utf-8",
+    )
 
     document_service._write_manifest([document])
 
     deletion_attempts = []
 
-    def fake_delete_chunks(document_id):
+    def fake_delete_chunks(
+        document_id,
+        *,
+        user_id=None,
+    ):
         deletion_attempts.append(document_id)
 
     def fail_manifest_write(documents):
@@ -252,10 +527,15 @@ def test_failed_manifest_write_preserves_document_during_deletion(
         OSError,
         match="Simulated manifest write failure",
     ):
-        document_service.remove_document("test-document-123")
+        document_service.remove_document(
+            "test-document-123",
+            user_id=TEST_USER_ID,
+        )
 
     assert stored_file.exists()
-    assert document_service.list_documents() == [document]
+    assert document_service.list_documents(
+        user_id=TEST_USER_ID
+    ) == [document]
     assert deletion_attempts == []
 
 
@@ -263,13 +543,12 @@ def test_failed_file_deletion_preserves_document_and_vectors(
     monkeypatch,
     tmp_path,
 ):
-    from pathlib import Path
-
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     document = {
         "id": "test-document-456",
+        "user_id": TEST_USER_ID,
         "filename": "sample.txt",
         "file_type": "txt",
         "pages": 1,
@@ -277,20 +556,27 @@ def test_failed_file_deletion_preserves_document_and_vectors(
     }
 
     stored_file = upload_dir / "test-document-456.txt"
-    stored_file.write_text("Sample content", encoding="utf-8")
+    stored_file.write_text(
+        "Sample content",
+        encoding="utf-8",
+    )
 
     document_service._write_manifest([document])
 
     deletion_attempts = []
-
-    def fake_delete_chunks(document_id):
-        deletion_attempts.append(document_id)
-
     original_unlink = Path.unlink
+
+    def fake_delete_chunks(
+        document_id,
+        *,
+        user_id=None,
+    ):
+        deletion_attempts.append(document_id)
 
     def fail_file_deletion(self, *args, **kwargs):
         if self == stored_file:
             raise OSError("Simulated file deletion failure")
+
         return original_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(
@@ -308,10 +594,15 @@ def test_failed_file_deletion_preserves_document_and_vectors(
         OSError,
         match="Simulated file deletion failure",
     ):
-        document_service.remove_document("test-document-456")
+        document_service.remove_document(
+            "test-document-456",
+            user_id=TEST_USER_ID,
+        )
 
     assert stored_file.exists()
-    assert document_service.list_documents() == [document]
+    assert document_service.list_documents(
+        user_id=TEST_USER_ID
+    ) == [document]
     assert deletion_attempts == []
 
 
@@ -324,6 +615,7 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
 
     document = {
         "id": "recovery-document-789",
+        "user_id": TEST_USER_ID,
         "filename": "recovery.txt",
         "file_type": "txt",
         "pages": 1,
@@ -343,6 +635,7 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
             "text": "First original chunk",
             "metadata": {
                 "document_id": "recovery-document-789",
+                "user_id": TEST_USER_ID,
                 "page": 0,
                 "chunk_index": 0,
             },
@@ -354,6 +647,7 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
             "text": "Second original chunk",
             "metadata": {
                 "document_id": "recovery-document-789",
+                "user_id": TEST_USER_ID,
                 "page": 0,
                 "chunk_index": 1,
             },
@@ -367,14 +661,22 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
 
     monkeypatch.setattr(
         "app.rag.vector_store.get_document_chunks",
-        lambda document_id: original_chunks,
+        lambda document_id, *, user_id=None: original_chunks,
     )
 
-    def fail_vector_deletion(document_id):
+    def fail_vector_deletion(
+        document_id,
+        *,
+        user_id=None,
+    ):
         deletion_attempts.append(document_id)
         raise RuntimeError("Simulated vector deletion failure")
 
-    def capture_restored_chunks(chunks):
+    def capture_restored_chunks(
+        chunks,
+        *,
+        user_id=None,
+    ):
         restored_chunks.extend(chunks)
 
     monkeypatch.setattr(
@@ -391,12 +693,17 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
         RuntimeError,
         match="Simulated vector deletion failure",
     ):
-        document_service.remove_document("recovery-document-789")
+        document_service.remove_document(
+            "recovery-document-789",
+            user_id=TEST_USER_ID,
+        )
 
     assert stored_file.exists()
     assert stored_file.read_bytes() == original_content
 
-    assert document_service.list_documents() == [document]
+    assert document_service.list_documents(
+        user_id=TEST_USER_ID
+    ) == [document]
 
     assert deletion_attempts == ["recovery-document-789"]
 
@@ -407,6 +714,10 @@ def test_vector_deletion_failure_restores_document_and_original_chunks(
 
     assert restored_chunks == original_chunks
 
+
+# --------------------------------------------------
+# DUPLICATE DOCUMENT TESTS
+# --------------------------------------------------
 
 def test_duplicate_content_is_rejected_even_with_different_filename(
     monkeypatch,
@@ -425,7 +736,7 @@ def test_duplicate_content_is_rejected_even_with_different_filename(
     monkeypatch.setattr(
         document_service,
         "add_chunks",
-        lambda texts, metadatas, ids: add_attempts.append(ids),
+        lambda texts, metadatas, ids, *, user_id: add_attempts.append(ids),
     )
 
     content = b"This is the same document content."
@@ -433,6 +744,7 @@ def test_duplicate_content_is_rejected_even_with_different_filename(
     first_document = document_service.ingest_file(
         "original.txt",
         content,
+        user_id=TEST_USER_ID,
     )
 
     with pytest.raises(
@@ -442,13 +754,15 @@ def test_duplicate_content_is_rejected_even_with_different_filename(
         document_service.ingest_file(
             "renamed-copy.txt",
             content,
+            user_id=TEST_USER_ID,
         )
 
-    documents = document_service.list_documents()
+    documents = document_service.list_documents(
+        user_id=TEST_USER_ID
+    )
 
     assert len(documents) == 1
     assert documents[0]["id"] == first_document["id"]
-
     assert len(add_attempts) == 1
     assert len(list(upload_dir.iterdir())) == 1
 
@@ -468,20 +782,30 @@ def test_duplicate_content_with_same_filename_is_rejected(
     monkeypatch.setattr(
         document_service,
         "add_chunks",
-        lambda texts, metadatas, ids: None,
+        lambda texts, metadatas, ids, *, user_id: None,
     )
 
     content = b"Repeated document content."
 
-    document_service.ingest_file("report.txt", content)
+    document_service.ingest_file(
+        "report.txt",
+        content,
+        user_id=TEST_USER_ID,
+    )
 
     with pytest.raises(
         ValueError,
         match="already been uploaded",
     ):
-        document_service.ingest_file("report.txt", content)
+        document_service.ingest_file(
+            "report.txt",
+            content,
+            user_id=TEST_USER_ID,
+        )
 
-    assert len(document_service.list_documents()) == 1
+    assert len(
+        document_service.list_documents(user_id=TEST_USER_ID)
+    ) == 1
 
 
 def test_different_content_with_same_filename_is_allowed(
@@ -499,22 +823,26 @@ def test_different_content_with_same_filename_is_allowed(
     monkeypatch.setattr(
         document_service,
         "add_chunks",
-        lambda texts, metadatas, ids: None,
+        lambda texts, metadatas, ids, *, user_id: None,
     )
 
     first_document = document_service.ingest_file(
         "report.txt",
         b"First version of the report.",
+        user_id=TEST_USER_ID,
     )
 
     second_document = document_service.ingest_file(
         "report.txt",
         b"Second version of the report.",
+        user_id=TEST_USER_ID,
     )
 
     assert first_document["id"] != second_document["id"]
 
-    documents = document_service.list_documents()
+    documents = document_service.list_documents(
+        user_id=TEST_USER_ID
+    )
 
     assert len(documents) == 2
     assert documents[0]["content_hash"] != documents[1]["content_hash"]
@@ -529,6 +857,7 @@ def test_duplicate_legacy_document_without_hash_is_rejected(
 
     legacy_document = {
         "id": "legacy-document-123",
+        "user_id": TEST_USER_ID,
         "filename": "old-report.txt",
         "file_type": "txt",
         "pages": 1,
@@ -554,16 +883,23 @@ def test_duplicate_legacy_document_without_hash_is_rejected(
     monkeypatch.setattr(
         document_service,
         "add_chunks",
-        lambda texts, metadatas, ids: embedding_attempts.append(ids),
+        lambda texts, metadatas, ids, *, user_id: embedding_attempts.append(ids),
     )
 
     with pytest.raises(
         ValueError,
         match="already been uploaded",
     ):
-        document_service.ingest_file("new-name.txt", original_content)
+        document_service.ingest_file(
+            "new-name.txt",
+            original_content,
+            user_id=TEST_USER_ID,
+        )
 
-    assert document_service.list_documents() == [legacy_document]
+    assert document_service.list_documents(
+        user_id=TEST_USER_ID
+    ) == [legacy_document]
+
     assert split_attempts == []
     assert embedding_attempts == []
     assert list(upload_dir.iterdir()) == [stored_file]
@@ -578,6 +914,7 @@ def test_duplicate_legacy_document_without_file_type_is_rejected(
 
     legacy_document = {
         "id": "legacy-doc_456",
+        "user_id": TEST_USER_ID,
         "filename": "old-report.txt",
     }
 
@@ -588,13 +925,16 @@ def test_duplicate_legacy_document_without_file_type_is_rejected(
 
     document_service._write_manifest([legacy_document])
 
-    documents = document_service.list_documents()
+    documents = document_service.list_documents(
+        user_id=TEST_USER_ID
+    )
 
     assert documents == [legacy_document]
 
     assert document_service._is_duplicate_content(
         original_content,
         documents,
+        user_id=TEST_USER_ID,
     ) is True
 
 
@@ -607,6 +947,7 @@ def test_legacy_document_without_file_type_can_be_deleted(
 
     legacy_document = {
         "id": "legacy-delete-789",
+        "user_id": TEST_USER_ID,
         "filename": "old-report.txt",
     }
 
@@ -622,10 +963,14 @@ def test_legacy_document_without_file_type_can_be_deleted(
 
     monkeypatch.setattr(
         "app.rag.vector_store.get_document_chunks",
-        lambda document_id: [],
+        lambda document_id, *, user_id=None: [],
     )
 
-    def fake_delete_chunks(document_id):
+    def fake_delete_chunks(
+        document_id,
+        *,
+        user_id=None,
+    ):
         deletion_attempts.append(document_id)
 
     monkeypatch.setattr(
@@ -633,21 +978,155 @@ def test_legacy_document_without_file_type_can_be_deleted(
         fake_delete_chunks,
     )
 
-    result = document_service.remove_document("legacy-delete-789")
+    result = document_service.remove_document(
+        "legacy-delete-789",
+        user_id=TEST_USER_ID,
+    )
 
     assert result is True
     assert not stored_file.exists()
-    assert document_service.list_documents() == []
+
+    assert document_service.list_documents(
+        user_id=TEST_USER_ID
+    ) == []
+
     assert deletion_attempts == ["legacy-delete-789"]
 
 
-def test_duplicate_upload_returns_http_409(monkeypatch):
-    from fastapi.testclient import TestClient
+# --------------------------------------------------
+# MULTI-USER DOCUMENT OWNERSHIP TESTS
+# --------------------------------------------------
 
+def test_list_documents_returns_only_current_users_documents(
+    monkeypatch,
+):
+    documents = [
+        {
+            "id": "document-user-1",
+            "user_id": TEST_USER_ID,
+            "filename": "user-one.txt",
+        },
+        {
+            "id": "document-user-2",
+            "user_id": OTHER_USER_ID,
+            "filename": "user-two.txt",
+        },
+    ]
+
+    monkeypatch.setattr(
+        document_service,
+        "_read_manifest",
+        lambda: documents,
+    )
+
+    result = document_service.list_documents(
+        user_id=TEST_USER_ID
+    )
+
+    assert len(result) == 1
+    assert result[0]["id"] == "document-user-1"
+    assert result[0]["user_id"] == TEST_USER_ID
+
+
+def test_user_cannot_delete_another_users_document(
+    monkeypatch,
+):
+    documents = [
+        {
+            "id": "private-document",
+            "user_id": OTHER_USER_ID,
+            "filename": "private.txt",
+        },
+    ]
+
+    monkeypatch.setattr(
+        document_service,
+        "_read_manifest",
+        lambda: documents,
+    )
+
+    result = document_service.remove_document(
+        "private-document",
+        user_id=TEST_USER_ID,
+    )
+
+    assert result is False
+
+
+def test_users_can_upload_identical_content_independently(
+    monkeypatch,
+    tmp_path,
+):
+    upload_dir = setup_test_storage(monkeypatch, tmp_path)
+
+    monkeypatch.setattr(
+        document_service,
+        "split_text",
+        lambda text, size, overlap: ["Shared content chunk"],
+    )
+
+    add_attempts = []
+
+    monkeypatch.setattr(
+        document_service,
+        "add_chunks",
+        lambda texts, metadatas, ids, *, user_id: add_attempts.append(user_id),
+    )
+
+    content = b"Identical content uploaded by two different users."
+
+    first_document = document_service.ingest_file(
+        "shared.txt",
+        content,
+        user_id=TEST_USER_ID,
+    )
+
+    second_document = document_service.ingest_file(
+        "shared.txt",
+        content,
+        user_id=OTHER_USER_ID,
+    )
+
+    assert first_document["id"] != second_document["id"]
+
+    first_user_documents = document_service.list_documents(
+        user_id=TEST_USER_ID
+    )
+
+    second_user_documents = document_service.list_documents(
+        user_id=OTHER_USER_ID
+    )
+
+    assert len(first_user_documents) == 1
+    assert len(second_user_documents) == 1
+
+    assert first_user_documents[0]["id"] == first_document["id"]
+    assert second_user_documents[0]["id"] == second_document["id"]
+
+    assert add_attempts == [
+        TEST_USER_ID,
+        OTHER_USER_ID,
+    ]
+
+    assert len(list(upload_dir.iterdir())) == 2
+
+
+# --------------------------------------------------
+# API UPLOAD TESTS
+# --------------------------------------------------
+
+def test_duplicate_upload_returns_http_409(
+    monkeypatch,
+    authenticated_client,
+):
     from app.api.routes import documents as documents_route
-    from app.main import app
 
-    def reject_duplicate(filename, content):
+    def reject_duplicate(
+        filename,
+        content,
+        *,
+        user_id,
+    ):
         raise document_service.DuplicateDocumentError(
             "This document has already been uploaded."
         )
@@ -658,9 +1137,7 @@ def test_duplicate_upload_returns_http_409(monkeypatch):
         reject_duplicate,
     )
 
-    client = TestClient(app)
-
-    response = client.post(
+    response = authenticated_client.post(
         "/api/v1/documents/upload",
         files={
             "file": (
@@ -677,13 +1154,18 @@ def test_duplicate_upload_returns_http_409(monkeypatch):
     }
 
 
-def test_invalid_document_upload_returns_http_400(monkeypatch):
-    from fastapi.testclient import TestClient
-
+def test_invalid_document_upload_returns_http_400(
+    monkeypatch,
+    authenticated_client,
+):
     from app.api.routes import documents as documents_route
-    from app.main import app
 
-    def reject_invalid_document(filename, content):
+    def reject_invalid_document(
+        filename,
+        content,
+        *,
+        user_id,
+    ):
         raise ValueError("Invalid document content.")
 
     monkeypatch.setattr(
@@ -692,9 +1174,7 @@ def test_invalid_document_upload_returns_http_400(monkeypatch):
         reject_invalid_document,
     )
 
-    client = TestClient(app)
-
-    response = client.post(
+    response = authenticated_client.post(
         "/api/v1/documents/upload",
         files={
             "file": (
@@ -710,6 +1190,10 @@ def test_invalid_document_upload_returns_http_400(monkeypatch):
         "detail": "Invalid document content."
     }
 
+
+# --------------------------------------------------
+# CONCURRENT UPLOAD TESTS
+# --------------------------------------------------
 
 def test_concurrent_duplicate_uploads_only_store_one_document(
     monkeypatch,
@@ -731,7 +1215,7 @@ def test_concurrent_duplicate_uploads_only_store_one_document(
     monkeypatch.setattr(
         document_service,
         "add_chunks",
-        lambda texts, metadatas, ids: embedding_attempts.append(ids),
+        lambda texts, metadatas, ids, *, user_id: embedding_attempts.append(ids),
     )
 
     def upload_document():
@@ -741,6 +1225,7 @@ def test_concurrent_duplicate_uploads_only_store_one_document(
             return document_service.ingest_file(
                 "concurrent.txt",
                 content,
+                user_id=TEST_USER_ID,
             )
         except document_service.DuplicateDocumentError:
             return "duplicate"
@@ -754,22 +1239,31 @@ def test_concurrent_duplicate_uploads_only_store_one_document(
         )
 
     successful_uploads = [
-        result for result in results
+        result
+        for result in results
         if isinstance(result, dict)
     ]
 
     rejected_uploads = [
-        result for result in results
+        result
+        for result in results
         if result == "duplicate"
     ]
 
     assert len(successful_uploads) == 1
     assert len(rejected_uploads) == worker_count - 1
 
-    assert len(document_service.list_documents()) == 1
+    assert len(
+        document_service.list_documents(user_id=TEST_USER_ID)
+    ) == 1
+
     assert len(embedding_attempts) == 1
     assert len(list(upload_dir.iterdir())) == 1
 
+
+# --------------------------------------------------
+# MANIFEST ATOMICITY TESTS
+# --------------------------------------------------
 
 def test_write_manifest_atomically_creates_valid_manifest(
     monkeypatch,
@@ -805,7 +1299,11 @@ def test_failed_atomic_manifest_replace_preserves_original_manifest(
     def fail_replace(source, destination):
         raise OSError("Simulated atomic replacement failure")
 
-    monkeypatch.setattr(document_service.os, "replace", fail_replace)
+    monkeypatch.setattr(
+        document_service.os,
+        "replace",
+        fail_replace,
+    )
 
     with pytest.raises(OSError):
         document_service._write_manifest(updated)
@@ -829,7 +1327,9 @@ def test_corrupted_manifest_raises_document_manifest_error(
         encoding="utf-8",
     )
 
-    with pytest.raises(document_service.DocumentManifestError):
+    with pytest.raises(
+        document_service.DocumentManifestError
+    ):
         document_service._read_manifest()
 
 
@@ -979,7 +1479,9 @@ def test_read_manifest_rejects_invalid_documents(
         encoding="utf-8",
     )
 
-    with pytest.raises(document_service.DocumentManifestError):
+    with pytest.raises(
+        document_service.DocumentManifestError
+    ):
         document_service._read_manifest()
 
 
@@ -1035,6 +1537,7 @@ def test_manifest_validation_rejects_non_object_record(
 
     with pytest.raises(ValueError):
         document_service._write_manifest(documents)
+
 
 # --------------------------------------------------
 # DOCUMENT MANIFEST RELIABILITY TESTS
@@ -1176,152 +1679,9 @@ def test_successful_manifest_write_leaves_no_temporary_files(
     assert document_service._read_manifest() == documents
 
 
-def test_txt_extracted_text_size_limit_is_enforced(
-    monkeypatch,
-    tmp_path,
-):
-    monkeypatch.setattr(
-        document_service,
-        "MAX_EXTRACTED_TEXT_SIZE",
-        5,
-    )
-
-    file_path = tmp_path / "large.txt"
-    file_path.write_text("123456", encoding="utf-8")
-
-    with pytest.raises(ValueError, match="maximum allowed size"):
-        document_service._extract_pages(file_path)
-
-
-def test_pdf_page_limit_is_enforced(
-    monkeypatch,
-    tmp_path,
-):
-    class FakeReader:
-        is_encrypted = False
-        pages = [object(), object(), object()]
-
-    monkeypatch.setattr(
-        document_service,
-        "MAX_PDF_PAGES",
-        2,
-    )
-
-    monkeypatch.setattr(
-        document_service,
-        "PdfReader",
-        lambda path: FakeReader(),
-    )
-
-    file_path = tmp_path / "large.pdf"
-    file_path.write_bytes(b"fake pdf")
-
-    with pytest.raises(ValueError, match="maximum allowed page count"):
-        document_service._extract_pages(file_path)
-
-
-def test_pdf_extracted_text_size_limit_is_enforced(
-    monkeypatch,
-    tmp_path,
-):
-    class FakePage:
-        def extract_text(self):
-            return "123456"
-
-    class FakeReader:
-        is_encrypted = False
-        pages = [FakePage()]
-
-    monkeypatch.setattr(
-        document_service,
-        "MAX_EXTRACTED_TEXT_SIZE",
-        5,
-    )
-
-    monkeypatch.setattr(
-        document_service,
-        "PdfReader",
-        lambda path: FakeReader(),
-    )
-
-    file_path = tmp_path / "large.pdf"
-    file_path.write_bytes(b"fake pdf")
-
-    with pytest.raises(ValueError, match="maximum allowed size"):
-        document_service._extract_pages(file_path)
-
-
-def test_encrypted_pdf_is_rejected(
-    monkeypatch,
-    tmp_path,
-):
-    class FakeReader:
-        is_encrypted = True
-        pages = []
-
-    monkeypatch.setattr(
-        document_service,
-        "PdfReader",
-        lambda path: FakeReader(),
-    )
-
-    file_path = tmp_path / "encrypted.pdf"
-    file_path.write_bytes(b"fake pdf")
-
-    with pytest.raises(ValueError, match="Encrypted PDF"):
-        document_service._extract_pages(file_path)
-
-
-def test_malformed_pdf_returns_safe_error(
-    monkeypatch,
-    tmp_path,
-):
-    def fail_reader(path):
-        raise RuntimeError("Internal parser details")
-
-    monkeypatch.setattr(
-        document_service,
-        "PdfReader",
-        fail_reader,
-    )
-
-    file_path = tmp_path / "malformed.pdf"
-    file_path.write_bytes(b"not a real PDF")
-
-    with pytest.raises(
-        ValueError,
-        match="uploaded PDF could not be processed",
-    ) as error:
-        document_service._extract_pages(file_path)
-
-    assert "Internal parser details" not in str(error.value)
-
-
-def test_pdf_within_limits_is_extracted(
-    monkeypatch,
-    tmp_path,
-):
-    class FakePage:
-        def extract_text(self):
-            return "Safe PDF content"
-
-    class FakeReader:
-        is_encrypted = False
-        pages = [FakePage()]
-
-    monkeypatch.setattr(
-        document_service,
-        "PdfReader",
-        lambda path: FakeReader(),
-    )
-
-    file_path = tmp_path / "valid.pdf"
-    file_path.write_bytes(b"fake pdf")
-
-    pages = document_service._extract_pages(file_path)
-
-    assert pages == [(1, "Safe PDF content")]
-
+# --------------------------------------------------
+# UPLOAD FILENAME VALIDATION TESTS
+# --------------------------------------------------
 
 @pytest.mark.parametrize(
     "filename",
@@ -1356,10 +1716,14 @@ def test_unsafe_upload_filenames_are_rejected(
 ):
     upload_dir = setup_test_storage(monkeypatch, tmp_path)
 
-    with pytest.raises(ValueError, match="Invalid filename"):
+    with pytest.raises(
+        ValueError,
+        match="Invalid filename",
+    ):
         document_service.ingest_file(
             filename,
             b"Sample document content.",
+            user_id=TEST_USER_ID,
         )
 
     assert not upload_dir.exists()
@@ -1391,7 +1755,7 @@ def test_valid_upload_filenames_are_accepted(
     monkeypatch.setattr(
         document_service,
         "add_chunks",
-        lambda texts, metadatas, ids: None,
+        lambda texts, metadatas, ids, *, user_id: None,
     )
 
     if filename.lower().endswith(".pdf"):
@@ -1404,6 +1768,7 @@ def test_valid_upload_filenames_are_accepted(
     result = document_service.ingest_file(
         filename,
         b"Sample document content.",
+        user_id=TEST_USER_ID,
     )
 
     assert result["filename"] == filename

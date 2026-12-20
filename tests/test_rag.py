@@ -1,4 +1,6 @@
 
+TEST_USER_ID = "00000000-0000-4000-8000-000000000001"
+
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,6 +17,7 @@ def sample_match():
         "metadata": {
             "filename": "python_guide.txt",
             "page": 1,
+            "user_id": TEST_USER_ID,
         },
         "distance": 0.15,
         "hybrid_score": 0.032,
@@ -30,6 +33,7 @@ def sample_keyword_match():
         "metadata": {
             "filename": "rag_guide.txt",
             "page": 2,
+            "user_id": TEST_USER_ID,
         },
         "distance": None,
         "hybrid_score": 0.031,
@@ -71,21 +75,32 @@ def test_missing_gemini_api_key(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "")
 
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
-        rag_service.answer_question("What is Python?")
+        rag_service.answer_question(
+            "What is Python?",
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_invalid_top_k(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
 
     with pytest.raises(ValueError, match="top_k"):
-        rag_service.answer_question("What is Python?", top_k=0)
+        rag_service.answer_question(
+            "What is Python?",
+            top_k=0,
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_boolean_top_k_is_rejected(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
 
     with pytest.raises(ValueError, match="top_k"):
-        rag_service.answer_question("What is Python?", top_k=True)
+        rag_service.answer_question(
+            "What is Python?",
+            top_k=True,
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_no_retrieved_chunks(monkeypatch):
@@ -93,7 +108,10 @@ def test_no_retrieved_chunks(monkeypatch):
 
     search_mock = configure_fake_search(monkeypatch, [])
 
-    answer, sources = rag_service.answer_question("What is Python?")
+    answer, sources = rag_service.answer_question(
+        "What is Python?",
+        user_id=TEST_USER_ID,
+    )
 
     assert "couldn't find relevant information" in answer
     assert sources == []
@@ -101,6 +119,7 @@ def test_no_retrieved_chunks(monkeypatch):
     search_mock.assert_called_once_with(
         "What is Python?",
         top_k=rag_service.TOP_K,
+        user_id=TEST_USER_ID,
     )
 
 
@@ -120,6 +139,7 @@ def test_successful_answer_generation(monkeypatch):
     answer, sources = rag_service.answer_question(
         "What is Python?",
         top_k=3,
+        user_id=TEST_USER_ID,
     )
 
     assert answer == "Python is a programming language."
@@ -131,6 +151,7 @@ def test_successful_answer_generation(monkeypatch):
     search_mock.assert_called_once_with(
         "What is Python?",
         top_k=3,
+        user_id=TEST_USER_ID,
     )
 
     generation_call = fake_client.models.generate_content.call_args
@@ -147,7 +168,10 @@ def test_empty_gemini_response(monkeypatch):
     configure_fake_gemini(monkeypatch, "")
 
     with pytest.raises(RuntimeError, match="empty response"):
-        rag_service.answer_question("What is Python?")
+        rag_service.answer_question(
+            "What is Python?",
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_irrelevant_chunks_are_rejected(monkeypatch):
@@ -159,7 +183,8 @@ def test_irrelevant_chunks_are_rejected(monkeypatch):
     configure_fake_search(monkeypatch, [irrelevant_match])
 
     answer, sources = rag_service.answer_question(
-        "What is my first RAG project?"
+        "What is my first RAG project?",
+        user_id=TEST_USER_ID,
     )
 
     assert "couldn't find relevant information" in answer
@@ -179,7 +204,10 @@ def test_relevant_chunks_are_kept(monkeypatch):
         "Python is a programming language.",
     )
 
-    answer, sources = rag_service.answer_question("What is Python?")
+    answer, sources = rag_service.answer_question(
+        "What is Python?",
+        user_id=TEST_USER_ID,
+    )
 
     assert answer == "Python is a programming language."
     assert len(sources) == 1
@@ -199,7 +227,8 @@ def test_keyword_only_matches_are_kept(monkeypatch):
     )
 
     answer, sources = rag_service.answer_question(
-        "What is RAG?"
+        "What is RAG?",
+        user_id=TEST_USER_ID,
     )
 
     assert answer == "RAG combines retrieval and generation."
@@ -217,7 +246,10 @@ def test_keyword_only_match_without_keyword_method_is_rejected(monkeypatch):
 
     configure_fake_search(monkeypatch, [invalid_match])
 
-    answer, sources = rag_service.answer_question("What is RAG?")
+    answer, sources = rag_service.answer_question(
+        "What is RAG?",
+        user_id=TEST_USER_ID,
+    )
 
     assert "couldn't find relevant information" in answer
     assert sources == []
@@ -227,21 +259,31 @@ def test_empty_question_is_rejected(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
 
     with pytest.raises(ValueError, match="Question cannot be empty"):
-        rag_service.answer_question("")
+        rag_service.answer_question(
+            "",
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_whitespace_question_is_rejected(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
 
     with pytest.raises(ValueError, match="Question cannot be empty"):
-        rag_service.answer_question("   ")
+        rag_service.answer_question(
+            "   ",
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_invalid_negative_top_k_is_rejected(monkeypatch):
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
 
     with pytest.raises(ValueError, match="top_k"):
-        rag_service.answer_question("What is Python?", top_k=-1)
+        rag_service.answer_question(
+            "What is Python?",
+            top_k=-1,
+            user_id=TEST_USER_ID,
+        )
 
 
 def test_irrelevant_chunks_never_reach_gemini(monkeypatch):
@@ -261,7 +303,8 @@ def test_irrelevant_chunks_never_reach_gemini(monkeypatch):
     )
 
     answer, sources = rag_service.answer_question(
-        "What is quantum computing?"
+        "What is quantum computing?",
+        user_id=TEST_USER_ID,
     )
 
     assert "couldn't find relevant information" in answer
@@ -283,13 +326,16 @@ def test_candidate_pool_is_expanded_inside_hybrid_search(monkeypatch):
         "Python is a programming language.",
     )
 
-    rag_service.answer_question("What is Python?", top_k=3)
+    rag_service.answer_question(
+        "What is Python?",
+        top_k=3,
+        user_id=TEST_USER_ID,
+    )
 
-    # The RAG service passes the final retrieval limit.
-    # search_hybrid_chunks handles candidate expansion internally.
     search_mock.assert_called_once_with(
         "What is Python?",
         top_k=3,
+        user_id=TEST_USER_ID,
     )
 
 
@@ -304,6 +350,7 @@ def test_duplicate_chunks_are_not_selected_twice(monkeypatch):
     duplicate["metadata"] = {
         "filename": "another_file.txt",
         "page": 2,
+        "user_id": TEST_USER_ID,
     }
 
     monkeypatch.setattr(rag_service, "GEMINI_API_KEY", "fake-api-key")
@@ -321,6 +368,7 @@ def test_duplicate_chunks_are_not_selected_twice(monkeypatch):
     answer, sources = rag_service.answer_question(
         "What is Python?",
         top_k=2,
+        user_id=TEST_USER_ID,
     )
 
     assert answer == "Python is a programming language."
@@ -337,6 +385,7 @@ def test_distinct_chunks_are_preserved(monkeypatch):
         "metadata": {
             "filename": "machine_learning.txt",
             "page": 2,
+            "user_id": TEST_USER_ID,
         },
         "distance": 0.20,
         "hybrid_score": 0.030,
@@ -358,6 +407,7 @@ def test_distinct_chunks_are_preserved(monkeypatch):
     answer, sources = rag_service.answer_question(
         "Explain these topics.",
         top_k=2,
+        user_id=TEST_USER_ID,
     )
 
     assert len(sources) == 2
