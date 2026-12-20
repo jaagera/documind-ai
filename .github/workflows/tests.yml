@@ -1,3 +1,4 @@
+
 name: DocuMind AI Tests
 
 on:
@@ -18,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
-        env:
+    env:
       GEMINI_API_KEY: ci-placeholder-not-a-real-key
       JWT_SECRET_KEY: ci-only-test-secret-key-do-not-use-in-production-123456
       JWT_ALGORITHM: HS256
@@ -43,3 +44,4 @@ jobs:
       - name: Run test suite
         run: |
           python -m pytest -v
+
