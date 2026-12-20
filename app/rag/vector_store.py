@@ -67,12 +67,7 @@ def _get_gemini_client():
 # --------------------------------------------------
 
 class GeminiEmbedder:
-    """
-    Gemini embedding provider.
-
-    Retains the encode interface for compatibility
-    with existing vector-store tests.
-    """
+    """Gemini embedding provider."""
 
     def encode(
         self,
@@ -148,12 +143,6 @@ def _embed_texts(
     texts: list[str],
     task_type: str,
 ) -> list[list[float]]:
-    """
-    Generate document or query embeddings.
-
-    Supports fake encode-compatible embedders
-    used by the existing automated tests.
-    """
 
     if isinstance(_embedder, GeminiEmbedder):
         return _as_list(
@@ -196,6 +185,52 @@ def validate_search(
         )
 
 
+def _validate_user_id(user_id: str) -> None:
+    """Require a non-empty authenticated user identifier."""
+
+    if (
+        not isinstance(user_id, str)
+        or not user_id.strip()
+    ):
+        raise ValueError(
+            "A valid user ID is required."
+        )
+
+
+def _user_filter(user_id: str) -> dict:
+    """Return an exact ChromaDB ownership filter."""
+
+    _validate_user_id(user_id)
+
+    return {
+        "user_id": user_id,
+    }
+
+
+def _document_user_filter(
+    document_id: str,
+    user_id: str,
+) -> dict:
+    """Filter a document by both ID and owner."""
+
+    _validate_user_id(user_id)
+
+    if (
+        not isinstance(document_id, str)
+        or not document_id.strip()
+    ):
+        raise ValueError(
+            "Document ID must be a non-empty string."
+        )
+
+    return {
+        "$and": [
+            {"document_id": document_id},
+            {"user_id": user_id},
+        ]
+    }
+
+
 def _as_list(value):
     if value is None:
         return None
@@ -235,7 +270,12 @@ def add_chunks(
     texts: list[str],
     metadatas: list[dict],
     ids: list[str],
+    *,
+    user_id: str,
 ) -> None:
+    """Add document chunks with mandatory ownership metadata."""
+
+    _validate_user_id(user_id)
 
     if not texts:
         return
@@ -247,6 +287,30 @@ def add_chunks(
             "Texts, metadata, and IDs must have equal lengths."
         )
 
+    secured_metadatas = []
+
+    for metadata in metadatas:
+        if not isinstance(metadata, dict):
+            raise ValueError(
+                "Chunk metadata must be an object."
+            )
+
+        secured_metadata = dict(metadata)
+
+        if (
+            "user_id" in secured_metadata
+            and secured_metadata["user_id"] != user_id
+        ):
+            raise ValueError(
+                "Chunk ownership metadata is inconsistent."
+            )
+
+        secured_metadata["user_id"] = user_id
+
+        secured_metadatas.append(
+            secured_metadata
+        )
+
     embeddings = _embed_texts(
         texts,
         task_type="RETRIEVAL_DOCUMENT",
@@ -256,7 +320,7 @@ def add_chunks(
         ids=ids,
         documents=texts,
         embeddings=embeddings,
-        metadatas=metadatas,
+        metadatas=secured_metadatas,
     )
 
 
@@ -266,18 +330,18 @@ def add_chunks(
 
 def delete_document_chunks(
     document_id: str,
+    *,
+    user_id: str,
 ) -> None:
+    """Delete only chunks belonging to the specified user."""
 
-    if (
-        not isinstance(document_id, str)
-        or not document_id.strip()
-    ):
-        raise ValueError(
-            "Document ID must be a non-empty string."
-        )
+    where = _document_user_filter(
+        document_id,
+        user_id,
+    )
 
     _collection.delete(
-        where={"document_id": document_id}
+        where=where,
     )
 
 
@@ -287,18 +351,18 @@ def delete_document_chunks(
 
 def get_document_chunks(
     document_id: str,
+    *,
+    user_id: str,
 ) -> list[dict]:
+    """Retrieve only the specified user's chunks for recovery."""
 
-    if (
-        not isinstance(document_id, str)
-        or not document_id.strip()
-    ):
-        raise ValueError(
-            "Document ID must be a non-empty string."
-        )
+    where = _document_user_filter(
+        document_id,
+        user_id,
+    )
 
     result = _collection.get(
-        where={"document_id": document_id},
+        where=where,
         include=[
             "documents",
             "metadatas",
@@ -335,10 +399,21 @@ def get_document_chunks(
     chunks = []
 
     for index, chunk_id in enumerate(ids):
+        metadata = metadatas[index]
+
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("user_id") != user_id
+            or metadata.get("document_id") != document_id
+        ):
+            raise ValueError(
+                "Retrieved chunk ownership is inconsistent."
+            )
+
         chunks.append({
             "id": chunk_id,
             "text": documents[index],
-            "metadata": metadatas[index] or {},
+            "metadata": metadata,
             "embedding": embeddings[index],
         })
 
@@ -362,38 +437,87 @@ def get_document_chunks(
 
 def restore_document_chunks(
     chunks: list[dict],
+    *,
+    user_id: str,
 ) -> None:
+    """
+    Restore original chunks only if every chunk belongs
+    to the specified user and the same document.
+    """
+
+    _validate_user_id(user_id)
 
     if not chunks:
         return
 
-    ids = [
-        chunk["id"]
-        for chunk in chunks
-    ]
+    ids = []
+    documents = []
+    metadatas = []
+    embeddings = []
 
-    documents = [
-        chunk["text"]
-        for chunk in chunks
-    ]
+    expected_document_id = None
 
-    metadatas = [
-        chunk["metadata"]
-        for chunk in chunks
-    ]
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            raise ValueError(
+                "Invalid chunk data."
+            )
 
-    embeddings = [
-        chunk.get("embedding")
-        for chunk in chunks
-    ]
+        metadata = chunk.get("metadata")
 
-    if any(
-        embedding is None
-        for embedding in embeddings
-    ):
-        raise ValueError(
-            "Cannot restore chunks without their embeddings."
-        )
+        if not isinstance(metadata, dict):
+            raise ValueError(
+                "Chunk metadata must be an object."
+            )
+
+        if metadata.get("user_id") != user_id:
+            raise ValueError(
+                "Cannot restore chunks belonging to another user."
+            )
+
+        document_id = metadata.get("document_id")
+
+        if (
+            not isinstance(document_id, str)
+            or not document_id.strip()
+        ):
+            raise ValueError(
+                "Chunk document ID is missing."
+            )
+
+        if expected_document_id is None:
+            expected_document_id = document_id
+        elif document_id != expected_document_id:
+            raise ValueError(
+                "Cannot restore chunks from multiple documents."
+            )
+
+        chunk_id = chunk.get("id")
+        document = chunk.get("text")
+        embedding = chunk.get("embedding")
+
+        if (
+            not isinstance(chunk_id, str)
+            or not chunk_id.strip()
+        ):
+            raise ValueError(
+                "Chunk ID must be a non-empty string."
+            )
+
+        if not isinstance(document, str):
+            raise ValueError(
+                "Chunk text must be a string."
+            )
+
+        if embedding is None:
+            raise ValueError(
+                "Cannot restore chunks without their embeddings."
+            )
+
+        ids.append(chunk_id)
+        documents.append(document)
+        metadatas.append(dict(metadata))
+        embeddings.append(embedding)
 
     _collection.upsert(
         ids=ids,
@@ -410,9 +534,14 @@ def restore_document_chunks(
 def search_chunks(
     question: str,
     top_k: int = 4,
+    *,
+    user_id: str,
 ) -> list[dict]:
+    """Search only the authenticated user's documents."""
 
     validate_search(question, top_k)
+
+    ownership_filter = _user_filter(user_id)
 
     question_embedding = _embed_texts(
         [question],
@@ -422,6 +551,7 @@ def search_chunks(
     result = _collection.query(
         query_embeddings=question_embedding,
         n_results=top_k,
+        where=ownership_filter,
         include=[
             "documents",
             "metadatas",
@@ -437,7 +567,6 @@ def search_chunks(
     matches = []
 
     for index, document in enumerate(documents):
-
         metadata = (
             metadatas[index]
             if index < len(metadatas)
@@ -477,11 +606,17 @@ def search_chunks(
 def search_keyword_chunks(
     question: str,
     top_k: int = 4,
+    *,
+    user_id: str,
 ) -> list[dict]:
+    """Run BM25 exclusively against the authenticated user's chunks."""
 
     validate_search(question, top_k)
 
+    ownership_filter = _user_filter(user_id)
+
     result = _collection.get(
+        where=ownership_filter,
         include=[
             "documents",
             "metadatas",
@@ -521,6 +656,12 @@ def search_keyword_chunks(
     candidates = []
 
     for index, tokens in enumerate(tokenized_documents):
+        metadata = metadatas[index] or {}
+
+        if metadata.get("user_id") != user_id:
+            raise ValueError(
+                "Retrieved chunk ownership is inconsistent."
+            )
 
         if not query_token_set.intersection(tokens):
             continue
@@ -528,7 +669,7 @@ def search_keyword_chunks(
         candidates.append({
             "id": ids[index],
             "text": documents[index],
-            "metadata": metadatas[index] or {},
+            "metadata": metadata,
             "distance": None,
             "keyword_score": float(scores[index]),
         })
@@ -562,7 +703,6 @@ def reciprocal_rank_fusion(
     fused = {}
 
     for ranking_index, ranking in enumerate(rankings):
-
         method = (
             "dense"
             if ranking_index == 0
@@ -572,11 +712,9 @@ def reciprocal_rank_fusion(
         )
 
         for rank, match in enumerate(ranking, start=1):
-
             chunk_id = match.get("id")
 
             if chunk_id is None:
-
                 metadata_key = repr(
                     sorted(
                         (match.get("metadata") or {}).items(),
@@ -589,7 +727,6 @@ def reciprocal_rank_fusion(
                     match.get("text", ""),
                     metadata_key,
                 )
-
             else:
                 key = ("id", chunk_id)
 
@@ -634,9 +771,14 @@ def reciprocal_rank_fusion(
 def search_hybrid_chunks(
     question: str,
     top_k: int = 4,
+    *,
+    user_id: str,
 ) -> list[dict]:
+    """Combine dense and keyword retrieval for one user only."""
 
     validate_search(question, top_k)
+
+    ownership_filter = _user_filter(user_id)
 
     candidate_limit = (
         top_k * CANDIDATE_MULTIPLIER
@@ -645,11 +787,13 @@ def search_hybrid_chunks(
     dense_matches = search_chunks(
         question,
         top_k=candidate_limit,
+        user_id=ownership_filter["user_id"],
     )
 
     keyword_matches = search_keyword_chunks(
         question,
         top_k=candidate_limit,
+        user_id=ownership_filter["user_id"],
     )
 
     fused_results = reciprocal_rank_fusion(
@@ -673,6 +817,7 @@ def count_chunks() -> int:
 def get_collection_count() -> int:
     return count_chunks()
 
+
 def get_collection_page(
     limit: int = 500,
     offset: int = 0,
@@ -680,8 +825,7 @@ def get_collection_page(
     """
     Retrieve one page of vector records without loading embeddings.
 
-    This function is intended for storage inspection and
-    reconciliation, not semantic retrieval.
+    Used by storage reconciliation, not semantic retrieval.
     """
 
     if (
@@ -689,14 +833,18 @@ def get_collection_page(
         or isinstance(limit, bool)
         or limit < 1
     ):
-        raise ValueError("limit must be a positive integer.")
+        raise ValueError(
+            "limit must be a positive integer."
+        )
 
     if (
         not isinstance(offset, int)
         or isinstance(offset, bool)
         or offset < 0
     ):
-        raise ValueError("offset must be a non-negative integer.")
+        raise ValueError(
+            "offset must be a non-negative integer."
+        )
 
     return _collection.get(
         limit=limit,

@@ -1,3 +1,4 @@
+
 import ipaddress
 import math
 import os
@@ -310,3 +311,35 @@ CORS_ORIGINS = _cors_origins_env(
     "CORS_ORIGINS",
     "http://localhost:5173,http://127.0.0.1:5173",
 )
+
+
+# --------------------------------------------------
+# AUTHENTICATION / JWT
+# --------------------------------------------------
+
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "").strip()
+
+JWT_ALGORITHM = os.getenv(
+    "JWT_ALGORITHM",
+    "HS256",
+).strip()
+
+ACCESS_TOKEN_EXPIRE_MINUTES = _positive_int_env(
+    "ACCESS_TOKEN_EXPIRE_MINUTES",
+    "30",
+)
+
+if not JWT_SECRET_KEY:
+    raise ValueError(
+        "JWT_SECRET_KEY must be configured."
+    )
+
+if len(JWT_SECRET_KEY) < 32:
+    raise ValueError(
+        "JWT_SECRET_KEY must contain at least 32 characters."
+    )
+
+if JWT_ALGORITHM != "HS256":
+    raise ValueError(
+        "JWT_ALGORITHM must be HS256."
+    )

@@ -51,6 +51,10 @@ def setup_vector_store(monkeypatch, result=None):
     return collection
 
 
+# --------------------------------------------------
+# GET DOCUMENT CHUNKS
+# --------------------------------------------------
+
 def test_get_document_chunks_returns_chunks(monkeypatch):
     collection = setup_vector_store(
         monkeypatch,
@@ -58,8 +62,16 @@ def test_get_document_chunks_returns_chunks(monkeypatch):
             "ids": ["chunk-1", "chunk-2"],
             "documents": ["First chunk", "Second chunk"],
             "metadatas": [
-                {"document_id": "doc-1", "page": 1},
-                {"document_id": "doc-1", "page": 2},
+                {
+                    "document_id": "doc-1",
+                    "user_id": "user-1",
+                    "page": 1,
+                },
+                {
+                    "document_id": "doc-1",
+                    "user_id": "user-1",
+                    "page": 2,
+                },
             ],
             "embeddings": FakeEmbeddings([
                 [0.1, 0.2],
@@ -68,27 +80,51 @@ def test_get_document_chunks_returns_chunks(monkeypatch):
         },
     )
 
-    results = vector_store.get_document_chunks("doc-1")
+    results = vector_store.get_document_chunks(
+        "doc-1",
+        user_id="user-1",
+    )
 
     assert len(results) == 2
     assert results[0]["id"] == "chunk-1"
     assert results[0]["text"] == "First chunk"
     assert results[0]["embedding"] == [0.1, 0.2]
+
     assert collection.last_get["where"] == {
-        "document_id": "doc-1"
+        "$and": [
+            {"document_id": "doc-1"},
+            {"user_id": "user-1"},
+        ]
     }
 
 
-def test_get_document_chunks_sorts_by_page_and_index(monkeypatch):
+def test_get_document_chunks_sorts_by_page_and_index(
+    monkeypatch,
+):
     setup_vector_store(
         monkeypatch,
         {
             "ids": ["chunk-3", "chunk-1", "chunk-2"],
             "documents": ["Third", "First", "Second"],
             "metadatas": [
-                {"page": 2, "chunk_index": 0},
-                {"page": 1, "chunk_index": 0},
-                {"page": 1, "chunk_index": 1},
+                {
+                    "document_id": "doc-1",
+                    "user_id": "user-1",
+                    "page": 2,
+                    "chunk_index": 0,
+                },
+                {
+                    "document_id": "doc-1",
+                    "user_id": "user-1",
+                    "page": 1,
+                    "chunk_index": 0,
+                },
+                {
+                    "document_id": "doc-1",
+                    "user_id": "user-1",
+                    "page": 1,
+                    "chunk_index": 1,
+                },
             ],
             "embeddings": FakeEmbeddings([
                 [0.3, 0.4],
@@ -98,7 +134,10 @@ def test_get_document_chunks_sorts_by_page_and_index(monkeypatch):
         },
     )
 
-    results = vector_store.get_document_chunks("doc-1")
+    results = vector_store.get_document_chunks(
+        "doc-1",
+        user_id="user-1",
+    )
 
     assert [chunk["id"] for chunk in results] == [
         "chunk-1",
@@ -107,7 +146,9 @@ def test_get_document_chunks_sorts_by_page_and_index(monkeypatch):
     ]
 
 
-def test_get_document_chunks_handles_empty_results(monkeypatch):
+def test_get_document_chunks_handles_empty_results(
+    monkeypatch,
+):
     setup_vector_store(
         monkeypatch,
         {
@@ -118,7 +159,10 @@ def test_get_document_chunks_handles_empty_results(monkeypatch):
         },
     )
 
-    results = vector_store.get_document_chunks("doc-1")
+    results = vector_store.get_document_chunks(
+        "doc-1",
+        user_id="user-1",
+    )
 
     assert results == []
 
@@ -127,32 +171,50 @@ def test_get_document_chunks_rejects_empty_id(monkeypatch):
     setup_vector_store(monkeypatch)
 
     with pytest.raises(ValueError, match="Document ID"):
-        vector_store.get_document_chunks("")
+        vector_store.get_document_chunks(
+            "",
+            user_id="user-1",
+        )
 
 
 def test_get_document_chunks_rejects_invalid_id(monkeypatch):
     setup_vector_store(monkeypatch)
 
     with pytest.raises(ValueError, match="Document ID"):
-        vector_store.get_document_chunks(None)
+        vector_store.get_document_chunks(
+            None,
+            user_id="user-1",
+        )
 
 
-def test_get_document_chunks_rejects_missing_embeddings(monkeypatch):
+def test_get_document_chunks_rejects_missing_embeddings(
+    monkeypatch,
+):
     setup_vector_store(
         monkeypatch,
         {
             "ids": ["chunk-1"],
             "documents": ["Some text"],
-            "metadatas": [{}],
+            "metadatas": [
+                {
+                    "document_id": "doc-1",
+                    "user_id": "user-1",
+                }
+            ],
             "embeddings": None,
         },
     )
 
     with pytest.raises(ValueError, match="missing embeddings"):
-        vector_store.get_document_chunks("doc-1")
+        vector_store.get_document_chunks(
+            "doc-1",
+            user_id="user-1",
+        )
 
 
-def test_get_document_chunks_rejects_incomplete_data(monkeypatch):
+def test_get_document_chunks_rejects_incomplete_data(
+    monkeypatch,
+):
     setup_vector_store(
         monkeypatch,
         {
@@ -164,60 +226,236 @@ def test_get_document_chunks_rejects_incomplete_data(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="incomplete"):
-        vector_store.get_document_chunks("doc-1")
+        vector_store.get_document_chunks(
+            "doc-1",
+            user_id="user-1",
+        )
 
 
-def test_restore_document_chunks_preserves_original_ids(monkeypatch):
+def test_get_document_chunks_rejects_wrong_owner(
+    monkeypatch,
+):
+    setup_vector_store(
+        monkeypatch,
+        {
+            "ids": ["chunk-1"],
+            "documents": ["Private content"],
+            "metadatas": [
+                {
+                    "document_id": "doc-1",
+                    "user_id": "user-2",
+                }
+            ],
+            "embeddings": FakeEmbeddings([[0.1, 0.2]]),
+        },
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="ownership",
+    ):
+        vector_store.get_document_chunks(
+            "doc-1",
+            user_id="user-1",
+        )
+
+
+# --------------------------------------------------
+# RESTORE DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def test_restore_document_chunks_preserves_original_ids(
+    monkeypatch,
+):
     collection = setup_vector_store(monkeypatch)
 
     chunks = [
         {
             "id": "chunk-1",
             "text": "First chunk",
-            "metadata": {"document_id": "doc-1"},
+            "metadata": {
+                "document_id": "doc-1",
+                "user_id": "user-1",
+            },
             "embedding": [0.1, 0.2],
         },
         {
             "id": "chunk-2",
             "text": "Second chunk",
-            "metadata": {"document_id": "doc-1"},
+            "metadata": {
+                "document_id": "doc-1",
+                "user_id": "user-1",
+            },
             "embedding": [0.3, 0.4],
         },
     ]
 
-    vector_store.restore_document_chunks(chunks)
+    vector_store.restore_document_chunks(
+        chunks,
+        user_id="user-1",
+    )
 
     assert collection.last_upsert["ids"] == [
         "chunk-1",
         "chunk-2",
     ]
+
     assert collection.last_upsert["documents"] == [
         "First chunk",
         "Second chunk",
     ]
+
     assert collection.last_upsert["embeddings"] == [
         [0.1, 0.2],
         [0.3, 0.4],
     ]
 
+    assert collection.last_upsert["metadatas"] == [
+        {
+            "document_id": "doc-1",
+            "user_id": "user-1",
+        },
+        {
+            "document_id": "doc-1",
+            "user_id": "user-1",
+        },
+    ]
 
-def test_restore_document_chunks_handles_empty_list(monkeypatch):
+
+def test_restore_document_chunks_handles_empty_list(
+    monkeypatch,
+):
     collection = setup_vector_store(monkeypatch)
 
-    vector_store.restore_document_chunks([])
+    vector_store.restore_document_chunks(
+        [],
+        user_id="user-1",
+    )
 
     assert collection.last_upsert is None
 
 
-def test_delete_document_chunks_uses_document_id(monkeypatch):
+def test_restore_document_chunks_rejects_another_user(
+    monkeypatch,
+):
     collection = setup_vector_store(monkeypatch)
 
-    vector_store.delete_document_chunks("doc-1")
+    chunks = [
+        {
+            "id": "chunk-1",
+            "text": "Private content",
+            "metadata": {
+                "document_id": "doc-1",
+                "user_id": "user-2",
+            },
+            "embedding": [0.1, 0.2],
+        }
+    ]
 
-    assert collection.last_delete == {
-        "where": {"document_id": "doc-1"}
+    with pytest.raises(ValueError, match="another user"):
+        vector_store.restore_document_chunks(
+            chunks,
+            user_id="user-1",
+        )
+
+    assert collection.last_upsert is None
+
+
+def test_restore_document_chunks_rejects_mixed_owners(
+    monkeypatch,
+):
+    collection = setup_vector_store(monkeypatch)
+
+    chunks = [
+        {
+            "id": "chunk-1",
+            "text": "First",
+            "metadata": {
+                "document_id": "doc-1",
+                "user_id": "user-1",
+            },
+            "embedding": [0.1, 0.2],
+        },
+        {
+            "id": "chunk-2",
+            "text": "Second",
+            "metadata": {
+                "document_id": "doc-1",
+                "user_id": "user-2",
+            },
+            "embedding": [0.3, 0.4],
+        },
+    ]
+
+    with pytest.raises(ValueError, match="another user"):
+        vector_store.restore_document_chunks(
+            chunks,
+            user_id="user-1",
+        )
+
+    assert collection.last_upsert is None
+
+
+def test_restore_document_chunks_rejects_mixed_documents(
+    monkeypatch,
+):
+    collection = setup_vector_store(monkeypatch)
+
+    chunks = [
+        {
+            "id": "chunk-1",
+            "text": "First",
+            "metadata": {
+                "document_id": "doc-1",
+                "user_id": "user-1",
+            },
+            "embedding": [0.1, 0.2],
+        },
+        {
+            "id": "chunk-2",
+            "text": "Second",
+            "metadata": {
+                "document_id": "doc-2",
+                "user_id": "user-1",
+            },
+            "embedding": [0.3, 0.4],
+        },
+    ]
+
+    with pytest.raises(ValueError):
+        vector_store.restore_document_chunks(
+            chunks,
+            user_id="user-1",
+        )
+
+    assert collection.last_upsert is None
+
+
+# --------------------------------------------------
+# DELETE DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def test_delete_document_chunks_uses_document_and_user_id(
+    monkeypatch,
+):
+    collection = setup_vector_store(monkeypatch)
+
+    vector_store.delete_document_chunks(
+        "doc-1",
+        user_id="user-1",
+    )
+
+    assert collection.last_delete["where"] == {
+        "$and": [
+            {"document_id": "doc-1"},
+            {"user_id": "user-1"},
+        ]
     }
 
+
+# --------------------------------------------------
+# ADD CHUNKS
+# --------------------------------------------------
 
 def test_add_chunks_stores_embeddings(monkeypatch):
     collection = setup_vector_store(monkeypatch)
@@ -229,21 +467,40 @@ def test_add_chunks_stores_embeddings(monkeypatch):
             {"document_id": "doc-1"},
         ],
         ["chunk-1", "chunk-2"],
+        user_id="user-1",
     )
 
     assert collection.last_add["ids"] == [
         "chunk-1",
         "chunk-2",
     ]
+
     assert len(collection.last_add["embeddings"]) == 2
+
+    assert collection.last_add["metadatas"] == [
+        {
+            "document_id": "doc-1",
+            "user_id": "user-1",
+        },
+        {
+            "document_id": "doc-1",
+            "user_id": "user-1",
+        },
+    ]
 
 
 def test_add_chunks_handles_empty_list(monkeypatch):
     collection = setup_vector_store(monkeypatch)
 
-    vector_store.add_chunks([], [], [])
+    vector_store.add_chunks(
+        [],
+        [],
+        [],
+        user_id="user-1",
+    )
 
     assert collection.last_add is None
+
 
 # --------------------------------------------------
 # HYBRID RETRIEVAL TESTS
@@ -288,9 +545,18 @@ def test_search_keyword_chunks_returns_matching_documents(
                 "Python supports machine learning.",
             ],
             "metadatas": [
-                {"filename": "python.txt"},
-                {"filename": "javascript.txt"},
-                {"filename": "ml.txt"},
+                {
+                    "filename": "python.txt",
+                    "user_id": "user-1",
+                },
+                {
+                    "filename": "javascript.txt",
+                    "user_id": "user-1",
+                },
+                {
+                    "filename": "ml.txt",
+                    "user_id": "user-1",
+                },
             ],
         },
     )
@@ -298,9 +564,11 @@ def test_search_keyword_chunks_returns_matching_documents(
     results = vector_store.search_keyword_chunks(
         "Python AI",
         top_k=3,
+        user_id="user-1",
     )
 
     assert len(results) == 2
+
     assert {item["id"] for item in results} == {
         "chunk-1",
         "chunk-3",
@@ -316,6 +584,10 @@ def test_search_keyword_chunks_returns_matching_documents(
         "metadatas",
     ]
 
+    assert collection.last_get["where"] == {
+        "user_id": "user-1"
+    }
+
 
 def test_search_keyword_chunks_returns_empty_for_empty_collection(
     monkeypatch,
@@ -330,7 +602,8 @@ def test_search_keyword_chunks_returns_empty_for_empty_collection(
     )
 
     assert vector_store.search_keyword_chunks(
-        "Python"
+        "Python",
+        user_id="user-1",
     ) == []
 
 
@@ -342,12 +615,15 @@ def test_search_keyword_chunks_returns_empty_for_unmatched_query(
         {
             "ids": ["chunk-1"],
             "documents": ["Python is useful for AI."],
-            "metadatas": [{}],
+            "metadatas": [
+                {"user_id": "user-1"}
+            ],
         },
     )
 
     results = vector_store.search_keyword_chunks(
-        "unrelateddatabase"
+        "unrelateddatabase",
+        user_id="user-1",
     )
 
     assert results == []
@@ -375,6 +651,7 @@ def test_search_keyword_chunks_rejects_invalid_arguments(
         vector_store.search_keyword_chunks(
             question,
             top_k=top_k,
+            user_id="user-1",
         )
 
 
@@ -391,8 +668,15 @@ def test_search_keyword_chunks_rejects_incomplete_data(
     )
 
     with pytest.raises(ValueError, match="incomplete"):
-        vector_store.search_keyword_chunks("Python")
+        vector_store.search_keyword_chunks(
+            "Python",
+            user_id="user-1",
+        )
 
+
+# --------------------------------------------------
+# RECIPROCAL RANK FUSION
+# --------------------------------------------------
 
 def test_reciprocal_rank_fusion_combines_rankings():
     dense_results = [
@@ -433,8 +717,6 @@ def test_reciprocal_rank_fusion_combines_rankings():
 
     assert len(results) == 3
 
-    # chunk-2 appears in both rankings, so it should
-    # receive a score from both retrieval methods.
     chunk_2 = next(
         item for item in results
         if item["id"] == "chunk-2"
@@ -446,6 +728,7 @@ def test_reciprocal_rank_fusion_combines_rankings():
     ]
 
     assert chunk_2["distance"] == 0.3
+
     assert chunk_2["hybrid_score"] == pytest.approx(
         (1 / 62) + (1 / 61)
     )
@@ -492,8 +775,6 @@ def test_reciprocal_rank_fusion_sorts_by_hybrid_score():
         ]
     )
 
-    # Both chunks occur at the same ranks across the
-    # two lists, so their scores should be equal.
     assert results[0]["hybrid_score"] == pytest.approx(
         results[1]["hybrid_score"]
     )
@@ -521,13 +802,17 @@ def test_reciprocal_rank_fusion_handles_missing_ids():
     )
 
     assert len(results) == 1
+
     assert set(results[0]["retrieval_methods"]) == {
         "dense",
         "keyword",
     }
 
 
-@pytest.mark.parametrize("invalid_k", [0, -1, 1.5, True])
+@pytest.mark.parametrize(
+    "invalid_k",
+    [0, -1, 1.5, True],
+)
 def test_reciprocal_rank_fusion_rejects_invalid_k(
     invalid_k,
 ):
@@ -538,13 +823,18 @@ def test_reciprocal_rank_fusion_rejects_invalid_k(
         )
 
 
+# --------------------------------------------------
+# HYBRID SEARCH
+# --------------------------------------------------
+
 def test_search_hybrid_chunks_combines_both_retrievers(
     monkeypatch,
 ):
     calls = {}
 
-    def fake_dense_search(question, top_k):
-        calls["dense"] = (question, top_k)
+    def fake_dense_search(question, top_k, *, user_id):
+        calls["dense"] = (question, top_k, user_id)
+
         return [
             {
                 "id": "chunk-1",
@@ -554,8 +844,9 @@ def test_search_hybrid_chunks_combines_both_retrievers(
             }
         ]
 
-    def fake_keyword_search(question, top_k):
-        calls["keyword"] = (question, top_k)
+    def fake_keyword_search(question, top_k, *, user_id):
+        calls["keyword"] = (question, top_k, user_id)
+
         return [
             {
                 "id": "chunk-2",
@@ -581,10 +872,21 @@ def test_search_hybrid_chunks_combines_both_retrievers(
     results = vector_store.search_hybrid_chunks(
         "Python",
         top_k=3,
+        user_id="user-1",
     )
 
-    assert calls["dense"] == ("Python", 9)
-    assert calls["keyword"] == ("Python", 9)
+    assert calls["dense"] == (
+        "Python",
+        9,
+        "user-1",
+    )
+
+    assert calls["keyword"] == (
+        "Python",
+        9,
+        "user-1",
+    )
+
     assert len(results) == 2
 
 
@@ -594,11 +896,11 @@ def test_search_hybrid_chunks_limits_final_results(
     monkeypatch.setattr(
         vector_store,
         "search_chunks",
-        lambda question, top_k: [
+        lambda question, top_k, *, user_id: [
             {
                 "id": f"dense-{index}",
                 "text": f"Dense result {index}",
-                "metadata": {},
+                "metadata": {"user_id": user_id},
                 "distance": 0.2,
             }
             for index in range(top_k)
@@ -608,12 +910,13 @@ def test_search_hybrid_chunks_limits_final_results(
     monkeypatch.setattr(
         vector_store,
         "search_keyword_chunks",
-        lambda question, top_k: [],
+        lambda question, top_k, *, user_id: [],
     )
 
     results = vector_store.search_hybrid_chunks(
         "Python",
         top_k=2,
+        user_id="user-1",
     )
 
     assert len(results) == 2
@@ -638,10 +941,17 @@ def test_search_hybrid_chunks_rejects_invalid_arguments(
         vector_store.search_hybrid_chunks(
             question,
             top_k=top_k,
+            user_id="user-1",
         )
 
 
-def test_get_collection_page_uses_default_pagination(monkeypatch):
+# --------------------------------------------------
+# COLLECTION PAGINATION
+# --------------------------------------------------
+
+def test_get_collection_page_uses_default_pagination(
+    monkeypatch,
+):
     collection = setup_vector_store(
         monkeypatch,
         {
@@ -653,6 +963,7 @@ def test_get_collection_page_uses_default_pagination(monkeypatch):
     result = vector_store.get_collection_page()
 
     assert result["ids"] == ["chunk-1"]
+
     assert collection.last_get == {
         "limit": 500,
         "offset": 0,
@@ -660,7 +971,9 @@ def test_get_collection_page_uses_default_pagination(monkeypatch):
     }
 
 
-def test_get_collection_page_uses_custom_pagination(monkeypatch):
+def test_get_collection_page_uses_custom_pagination(
+    monkeypatch,
+):
     collection = setup_vector_store(
         monkeypatch,
         {
@@ -728,7 +1041,9 @@ def test_get_collection_page_rejects_invalid_offset(
         vector_store.get_collection_page(offset=offset)
 
 
-def test_get_collection_page_returns_empty_results(monkeypatch):
+def test_get_collection_page_returns_empty_results(
+    monkeypatch,
+):
     collection = setup_vector_store(
         monkeypatch,
         {

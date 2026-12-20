@@ -1,4 +1,3 @@
-
 from types import SimpleNamespace
 
 import pytest
@@ -41,7 +40,13 @@ class FakeCollection:
         return {
             "ids": [["chunk-1"]],
             "documents": [["Python is useful."]],
-            "metadatas": [[{"filename": "sample.txt", "page": 0}]],
+            "metadatas": [[
+                {
+                    "filename": "sample.txt",
+                    "page": 0,
+                    "user_id": "user-1",
+                }
+            ]],
             "distances": [[0.15]],
         }
 
@@ -94,11 +99,15 @@ def test_add_chunks_stores_embeddings(monkeypatch):
         ["Python is useful."],
         [{"filename": "sample.txt"}],
         ["chunk-1"],
+        user_id="user-1",
     )
 
-    assert collection.added_data["documents"] == ["Python is useful."]
+    assert collection.added_data["documents"] == [
+        "Python is useful."
+    ]
     assert collection.added_data["ids"] == ["chunk-1"]
     assert collection.added_data["embeddings"] == [[0.1, 0.2]]
+    assert collection.added_data["metadatas"][0]["user_id"] == "user-1"
 
 
 def test_add_empty_chunks_does_nothing(monkeypatch):
@@ -106,7 +115,12 @@ def test_add_empty_chunks_does_nothing(monkeypatch):
 
     monkeypatch.setattr(vector_store, "_collection", collection)
 
-    vector_store.add_chunks([], [], [])
+    vector_store.add_chunks(
+        [],
+        [],
+        [],
+        user_id="user-1",
+    )
 
     assert collection.added_data == {}
 
@@ -118,13 +132,18 @@ def test_search_chunks_returns_matches(monkeypatch):
     monkeypatch.setattr(vector_store, "_embedder", embedder)
     monkeypatch.setattr(vector_store, "_collection", collection)
 
-    results = vector_store.search_chunks("What is Python?", top_k=3)
+    results = vector_store.search_chunks(
+        "What is Python?",
+        top_k=3,
+        user_id="user-1",
+    )
 
     assert len(results) == 1
     assert results[0]["text"] == "Python is useful."
     assert results[0]["metadata"]["filename"] == "sample.txt"
     assert results[0]["distance"] == 0.15
     assert collection.query_data["n_results"] == 3
+    assert collection.query_data["where"] == {"user_id": "user-1"}
 
 
 def test_delete_document_chunks(monkeypatch):
@@ -132,10 +151,16 @@ def test_delete_document_chunks(monkeypatch):
 
     monkeypatch.setattr(vector_store, "_collection", collection)
 
-    vector_store.delete_document_chunks("document-123")
+    vector_store.delete_document_chunks(
+        "document-123",
+        user_id="user-1",
+    )
 
     assert collection.deleted_filter == {
-        "document_id": "document-123"
+        "$and": [
+            {"document_id": "document-123"},
+            {"user_id": "user-1"},
+        ]
     }
 
 

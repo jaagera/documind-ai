@@ -1,21 +1,34 @@
+
 import logging
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.core.security import get_current_active_user
+from app.db.models import User
 from app.schemas.chat import AskRequest, AskResponse, Source
 from app.services.rag_service import answer_question
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/chat", tags=["RAG Chat"])
+router = APIRouter(
+    prefix="/chat",
+    tags=["RAG Chat"],
+)
 
 
-@router.post("/ask", response_model=AskResponse)
-def ask_question(payload: AskRequest):
+@router.post(
+    "/ask",
+    response_model=AskResponse,
+)
+def ask_question(
+    payload: AskRequest,
+    current_user: User = Depends(get_current_active_user),
+):
     try:
         answer, sources = answer_question(
             payload.question,
             payload.top_k,
+            user_id=str(current_user.id),
         )
 
         return AskResponse(

@@ -447,3 +447,100 @@ def test_reconciliation_inspects_all_records_across_pages(
     assert result["vector_chunks_checked"] == total_chunks
     assert result["issues_count"] == 0
     assert result["issues"] == []
+
+def test_matching_document_and_chunk_owners_are_healthy(
+    monkeypatch,
+    tmp_path,
+):
+    owner_id = "00000000-0000-4000-8000-000000000001"
+
+    document = {
+        **make_document(chunks=1),
+        "user_id": owner_id,
+    }
+
+    chunk = make_chunk(index=0)
+    chunk["metadata"]["user_id"] = owner_id
+
+    upload_dir = setup_storage(
+        monkeypatch,
+        tmp_path,
+        [document],
+        [chunk],
+    )
+
+    (upload_dir / "doc-1.txt").write_text(
+        "Sample document",
+        encoding="utf-8",
+    )
+
+    result = reconciliation.reconcile_storage()
+
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+
+
+def test_missing_chunk_owner_is_detected(
+    monkeypatch,
+    tmp_path,
+):
+    owner_id = "00000000-0000-4000-8000-000000000001"
+
+    document = {
+        **make_document(chunks=1),
+        "user_id": owner_id,
+    }
+
+    upload_dir = setup_storage(
+        monkeypatch,
+        tmp_path,
+        [document],
+        [make_chunk(index=0)],
+    )
+
+    (upload_dir / "doc-1.txt").write_text(
+        "Sample document",
+        encoding="utf-8",
+    )
+
+    result = reconciliation.reconcile_storage()
+
+    assert any(
+        issue["type"] == "missing_chunk_owner"
+        for issue in result["issues"]
+    )
+
+
+def test_different_chunk_owner_is_detected(
+    monkeypatch,
+    tmp_path,
+):
+    owner_a = "00000000-0000-4000-8000-000000000001"
+    owner_b = "00000000-0000-4000-8000-000000000002"
+
+    document = {
+        **make_document(chunks=1),
+        "user_id": owner_a,
+    }
+
+    chunk = make_chunk(index=0)
+    chunk["metadata"]["user_id"] = owner_b
+
+    upload_dir = setup_storage(
+        monkeypatch,
+        tmp_path,
+        [document],
+        [chunk],
+    )
+
+    (upload_dir / "doc-1.txt").write_text(
+        "Sample document",
+        encoding="utf-8",
+    )
+
+    result = reconciliation.reconcile_storage()
+
+    assert any(
+        issue["type"] == "ownership_mismatch"
+        for issue in result["issues"]
+    )

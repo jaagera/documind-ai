@@ -1,3 +1,5 @@
+TEST_USER_ID = "00000000-0000-4000-8000-000000000001"
+
 from app.rag import vector_store
 class FakeVectors(list):
     def tolist(self):
@@ -43,7 +45,7 @@ def test_retrieval_returns_multiple_chunks(monkeypatch):
         },
     )
 
-    results = vector_store.search_chunks("Tell me about Python", top_k=2)
+    results = vector_store.search_chunks("Tell me about Python", top_k=2, user_id=TEST_USER_ID)
 
     assert len(results) == 2
     assert results[0]["text"] == "Python is popular."
@@ -62,7 +64,7 @@ def test_retrieval_respects_top_k(monkeypatch):
         },
     )
 
-    vector_store.search_chunks("What is relevant?", top_k=7)
+    vector_store.search_chunks("What is relevant?", top_k=7, user_id=TEST_USER_ID)
 
     assert collection.last_query["n_results"] == 7
 
@@ -77,7 +79,7 @@ def test_retrieval_handles_no_results(monkeypatch):
         },
     )
 
-    results = vector_store.search_chunks("Unknown topic")
+    results = vector_store.search_chunks("Unknown topic", user_id=TEST_USER_ID)
 
     assert results == []
 
@@ -92,7 +94,7 @@ def test_retrieval_handles_missing_metadata(monkeypatch):
         },
     )
 
-    results = vector_store.search_chunks("Find document")
+    results = vector_store.search_chunks("Find document", user_id=TEST_USER_ID)
 
     assert results[0]["metadata"] == {}
 
@@ -107,7 +109,7 @@ def test_retrieval_handles_missing_distance(monkeypatch):
         },
     )
 
-    results = vector_store.search_chunks("Find document")
+    results = vector_store.search_chunks("Find document", user_id=TEST_USER_ID)
 
     assert results[0]["distance"] is None
 def test_retrieval_rejects_empty_question(monkeypatch):
@@ -116,7 +118,7 @@ def test_retrieval_rejects_empty_question(monkeypatch):
     import pytest
 
     with pytest.raises(ValueError, match="Question cannot be empty"):
-        vector_store.search_chunks("")
+        vector_store.search_chunks("", user_id=TEST_USER_ID)
 
 
 def test_retrieval_rejects_zero_top_k(monkeypatch):
@@ -125,7 +127,7 @@ def test_retrieval_rejects_zero_top_k(monkeypatch):
     import pytest
 
     with pytest.raises(ValueError, match="positive integer"):
-        vector_store.search_chunks("Python", top_k=0)
+        vector_store.search_chunks("Python", top_k=0, user_id=TEST_USER_ID)
 
 
 def test_retrieval_rejects_negative_top_k(monkeypatch):
@@ -134,4 +136,4 @@ def test_retrieval_rejects_negative_top_k(monkeypatch):
     import pytest
 
     with pytest.raises(ValueError, match="positive integer"):
-        vector_store.search_chunks("Python", top_k=-1)
+        vector_store.search_chunks("Python", top_k=-1, user_id=TEST_USER_ID)

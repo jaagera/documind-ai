@@ -10,6 +10,7 @@ from app.core.config import (
 )
 from app.rag.vector_store import search_hybrid_chunks
 
+
 SYSTEM_PROMPT = """
 You are DocuMind AI, an intelligent document question-answering assistant.
 
@@ -24,48 +25,112 @@ Rules:
 """
 
 
-def answer_question(question: str, top_k: int = None):
+def answer_question(
+    question: str,
+    top_k: int = None,
+    *,
+    user_id: str,
+):
     """
-    Retrieve relevant document chunks using hybrid search
-    and generate an answer using Gemini.
+    Answer questions using documents belonging exclusively
+    to the authenticated user.
 
     Returns:
         tuple: (answer, sources)
     """
 
+    # --------------------------------------------------
+    # INPUT VALIDATION
+    # --------------------------------------------------
+
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Question cannot be empty.")
 
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("A valid user ID is required.")
+
     if not GEMINI_API_KEY:
         raise RuntimeError(
-            "GEMINI_API_KEY is not configured. Add it to your .env file."
+            "GEMINI_API_KEY is not configured."
         )
 
-    retrieval_limit = top_k if top_k is not None else TOP_K
+    retrieval_limit = (
+        top_k if top_k is not None else TOP_K
+    )
 
     if (
         not isinstance(retrieval_limit, int)
         or isinstance(retrieval_limit, bool)
         or retrieval_limit < 1
+        or retrieval_limit > 10
     ):
-        raise ValueError("top_k must be a positive integer.")
+        raise ValueError(
+            "top_k must be between 1 and 10."
+        )
+
+    # --------------------------------------------------
+    # USER-SCOPED DOCUMENT RETRIEVAL
+    # --------------------------------------------------
 
     matches = search_hybrid_chunks(
         question,
         top_k=retrieval_limit,
+        user_id=user_id,
     )
 
-    relevant_matches = [
-        match
-        for match in matches
-        if (
-            (
-                match.get("distance") is not None
-                and match["distance"] <= MAX_RETRIEVAL_DISTANCE
+    # --------------------------------------------------
+    # OWNERSHIP VERIFICATION
+    # --------------------------------------------------
+
+    # Validate EVERY retrieved result before using its content.
+    # Never rely exclusively on database filtering.
+
+    for match in matches:
+        if not isinstance(match, dict):
+            raise RuntimeError(
+                "Invalid document retrieval result."
             )
-            or "keyword" in match.get("retrieval_methods", [])
+
+        metadata = match.get("metadata")
+
+        if not isinstance(metadata, dict):
+            raise RuntimeError(
+                "Document ownership verification failed."
+            )
+
+        if metadata.get("user_id") != user_id:
+            raise RuntimeError(
+                "Document ownership verification failed."
+            )
+
+    # --------------------------------------------------
+    # RELEVANCE FILTERING
+    # --------------------------------------------------
+
+    relevant_matches = []
+
+    for match in matches:
+        distance = match.get("distance")
+        retrieval_methods = match.get(
+            "retrieval_methods",
+            [],
         )
-    ]
+
+        if not isinstance(retrieval_methods, list):
+            continue
+
+        dense_relevant = (
+            isinstance(distance, (int, float))
+            and not isinstance(distance, bool)
+            and distance <= MAX_RETRIEVAL_DISTANCE
+        )
+
+        keyword_relevant = (
+            "keyword" in retrieval_methods
+        )
+
+        if dense_relevant or keyword_relevant:
+            relevant_matches.append(match)
 
     if not relevant_matches:
         return (
@@ -73,17 +138,27 @@ def answer_question(question: str, top_k: int = None):
             [],
         )
 
+    # --------------------------------------------------
+    # REMOVE DUPLICATE CHUNKS
+    # --------------------------------------------------
+
     unique_matches = []
     seen_chunks = set()
 
     for match in relevant_matches:
-        text = match.get("text", "")
+        text = match.get("text")
+
+        if not isinstance(text, str):
+            continue
 
         normalized_text = " ".join(
             text.split()
         ).casefold()
 
-        if not normalized_text or normalized_text in seen_chunks:
+        if not normalized_text:
+            continue
+
+        if normalized_text in seen_chunks:
             continue
 
         seen_chunks.add(normalized_text)
@@ -97,30 +172,59 @@ def answer_question(question: str, top_k: int = None):
             [],
         )
 
+    # --------------------------------------------------
+    # BUILD DOCUMENT CONTEXT AND SOURCES
+    # --------------------------------------------------
+
     context_parts = []
     sources = []
 
-    for index, match in enumerate(selected_matches, start=1):
-        metadata = match.get("metadata") or {}
+    for index, match in enumerate(
+        selected_matches,
+        start=1,
+    ):
+        metadata = match["metadata"]
+
+        # Final ownership verification immediately before
+        # document content enters the generation context.
+
+        if metadata.get("user_id") != user_id:
+            raise RuntimeError(
+                "Document ownership verification failed."
+            )
+
         page = metadata.get("page")
+        filename = metadata.get(
+            "filename",
+            "Unknown",
+        )
+
+        document_text = match["text"]
 
         context_parts.append(
-            f"[Source {index}] File: "
-            f"{metadata.get('filename', 'Unknown')}; "
+            f"[Source {index}] "
+            f"File: {filename}; "
             f"Page: {page if page is not None else 'Not applicable'}\n"
-            f"{match['text']}"
+            f"{document_text}"
         )
 
         sources.append({
-            "filename": metadata.get("filename", "Unknown"),
+            "filename": filename,
             "page": page,
-            "excerpt": match["text"][:500],
+            "excerpt": document_text[:500],
             "distance": match.get("distance"),
-            "retrieval_methods": match.get("retrieval_methods", []),
+            "retrieval_methods": match.get(
+                "retrieval_methods",
+                [],
+            ),
         })
 
+    # --------------------------------------------------
+    # GENERATE ANSWER
+    # --------------------------------------------------
+
     client = genai.Client(
-        api_key=GEMINI_API_KEY
+        api_key=GEMINI_API_KEY,
     )
 
     response = client.models.generate_content(
@@ -138,7 +242,13 @@ def answer_question(question: str, top_k: int = None):
         ),
     )
 
-    answer = (response.text or "").strip()
+    # --------------------------------------------------
+    # VALIDATE GEMINI RESPONSE
+    # --------------------------------------------------
+
+    answer = (
+        response.text or ""
+    ).strip()
 
     if not answer:
         raise RuntimeError(
