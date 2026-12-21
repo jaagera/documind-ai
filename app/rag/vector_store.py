@@ -136,8 +136,18 @@ _embedder = GeminiEmbedder()
 
 
 # --------------------------------------------------
-# EMBEDDING HELPER
+# EMBEDDING HELPERS
 # --------------------------------------------------
+
+def _as_list(value):
+    if value is None:
+        return None
+
+    if hasattr(value, "tolist"):
+        return value.tolist()
+
+    return list(value)
+
 
 def _embed_texts(
     texts: list[str],
@@ -186,7 +196,7 @@ def validate_search(
 
 
 def _validate_user_id(user_id: str) -> None:
-    """Require a non-empty authenticated user identifier."""
+    """Require a valid authenticated user identifier."""
 
     if (
         not isinstance(user_id, str)
@@ -231,16 +241,6 @@ def _document_user_filter(
     }
 
 
-def _as_list(value):
-    if value is None:
-        return None
-
-    if hasattr(value, "tolist"):
-        return value.tolist()
-
-    return list(value)
-
-
 def _sort_value(value):
     try:
         return (0, float(value))
@@ -273,18 +273,48 @@ def add_chunks(
     *,
     user_id: str,
 ) -> None:
-    """Add document chunks with mandatory ownership metadata."""
+    """Add chunks with mandatory ownership metadata."""
 
     _validate_user_id(user_id)
 
-    if not texts:
-        return
+    if not (
+        isinstance(texts, list)
+        and isinstance(metadatas, list)
+        and isinstance(ids, list)
+    ):
+        raise ValueError(
+            "Texts, metadata, and IDs must be lists."
+        )
 
     if not (
         len(texts) == len(metadatas) == len(ids)
     ):
         raise ValueError(
             "Texts, metadata, and IDs must have equal lengths."
+        )
+
+    if not texts:
+        return
+
+    if any(
+        not isinstance(text, str) or not text.strip()
+        for text in texts
+    ):
+        raise ValueError(
+            "Every chunk must contain non-empty text."
+        )
+
+    if any(
+        not isinstance(chunk_id, str) or not chunk_id.strip()
+        for chunk_id in ids
+    ):
+        raise ValueError(
+            "Every chunk ID must be a non-empty string."
+        )
+
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            "Chunk IDs must be unique."
         )
 
     secured_metadatas = []
@@ -316,6 +346,11 @@ def add_chunks(
         task_type="RETRIEVAL_DOCUMENT",
     )
 
+    if len(embeddings) != len(texts):
+        raise RuntimeError(
+            "Embedding count does not match chunk count."
+        )
+
     _collection.add(
         ids=ids,
         documents=texts,
@@ -335,13 +370,11 @@ def delete_document_chunks(
 ) -> None:
     """Delete only chunks belonging to the specified user."""
 
-    where = _document_user_filter(
-        document_id,
-        user_id,
-    )
-
     _collection.delete(
-        where=where,
+        where=_document_user_filter(
+            document_id,
+            user_id,
+        ),
     )
 
 
@@ -354,15 +387,13 @@ def get_document_chunks(
     *,
     user_id: str,
 ) -> list[dict]:
-    """Retrieve only the specified user's chunks for recovery."""
-
-    where = _document_user_filter(
-        document_id,
-        user_id,
-    )
+    """Retrieve only the specified user's chunks."""
 
     result = _collection.get(
-        where=where,
+        where=_document_user_filter(
+            document_id,
+            user_id,
+        ),
         include=[
             "documents",
             "metadatas",
@@ -384,12 +415,17 @@ def get_document_chunks(
             "Document chunks are missing embeddings."
         )
 
+    if documents is None or metadatas is None:
+        raise ValueError(
+            "Document chunks are incomplete."
+        )
+
     embeddings = _as_list(embeddings)
 
     if not (
         len(ids)
-        == len(documents or [])
-        == len(metadatas or [])
+        == len(documents)
+        == len(metadatas)
         == len(embeddings)
     ):
         raise ValueError(
@@ -440,12 +476,14 @@ def restore_document_chunks(
     *,
     user_id: str,
 ) -> None:
-    """
-    Restore original chunks only if every chunk belongs
-    to the specified user and the same document.
-    """
+    """Restore original chunks with strict ownership validation."""
 
     _validate_user_id(user_id)
+
+    if not isinstance(chunks, list):
+        raise ValueError(
+            "Chunks must be provided as a list."
+        )
 
     if not chunks:
         return
@@ -511,13 +549,26 @@ def restore_document_chunks(
 
         if embedding is None:
             raise ValueError(
-                "Cannot restore chunks without their embeddings."
+                "Cannot restore chunks without embeddings."
+            )
+
+        if hasattr(embedding, "tolist"):
+            embedding = embedding.tolist()
+
+        if not isinstance(embedding, (list, tuple)):
+            raise ValueError(
+                "Invalid chunk embedding."
             )
 
         ids.append(chunk_id)
         documents.append(document)
         metadatas.append(dict(metadata))
-        embeddings.append(embedding)
+        embeddings.append(list(embedding))
+
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            "Restored chunk IDs must be unique."
+        )
 
     _collection.upsert(
         ids=ids,
@@ -559,14 +610,28 @@ def search_chunks(
         ],
     )
 
-    ids = (result.get("ids") or [[]])[0]
     documents = (result.get("documents") or [[]])[0]
+    ids = (result.get("ids") or [[]])[0]
     metadatas = (result.get("metadatas") or [[]])[0]
     distances = (result.get("distances") or [[]])[0]
+
+    if not documents:
+        return []
 
     matches = []
 
     for index, document in enumerate(documents):
+        if not isinstance(document, str):
+            raise ValueError(
+                "Retrieved document text is invalid."
+            )
+
+        chunk_id = (
+            ids[index]
+            if index < len(ids)
+            else None
+        )
+
         metadata = (
             metadatas[index]
             if index < len(metadatas)
@@ -579,16 +644,26 @@ def search_chunks(
             else None
         )
 
-        chunk_id = (
-            ids[index]
-            if index < len(ids)
-            else None
-        )
+        if metadata is None:
+            metadata = {}
+
+        if not isinstance(metadata, dict):
+            raise ValueError(
+                "Retrieved chunk metadata is invalid."
+            )
+
+        if (
+            "user_id" in metadata
+            and metadata["user_id"] != user_id
+        ):
+            raise ValueError(
+                "Retrieved chunk ownership is inconsistent."
+            )
 
         matches.append({
             "id": chunk_id,
             "text": document,
-            "metadata": metadata or {},
+            "metadata": metadata,
             "distance": (
                 float(distance)
                 if distance is not None
@@ -656,9 +731,12 @@ def search_keyword_chunks(
     candidates = []
 
     for index, tokens in enumerate(tokenized_documents):
-        metadata = metadatas[index] or {}
+        metadata = metadatas[index]
 
-        if metadata.get("user_id") != user_id:
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("user_id") != user_id
+        ):
             raise ValueError(
                 "Retrieved chunk ownership is inconsistent."
             )
@@ -712,6 +790,11 @@ def reciprocal_rank_fusion(
         )
 
         for rank, match in enumerate(ranking, start=1):
+            if not isinstance(match, dict):
+                raise ValueError(
+                    "Invalid retrieval result."
+                )
+
             chunk_id = match.get("id")
 
             if chunk_id is None:
@@ -778,7 +861,7 @@ def search_hybrid_chunks(
 
     validate_search(question, top_k)
 
-    ownership_filter = _user_filter(user_id)
+    _validate_user_id(user_id)
 
     candidate_limit = (
         top_k * CANDIDATE_MULTIPLIER
@@ -787,13 +870,13 @@ def search_hybrid_chunks(
     dense_matches = search_chunks(
         question,
         top_k=candidate_limit,
-        user_id=ownership_filter["user_id"],
+        user_id=user_id,
     )
 
     keyword_matches = search_keyword_chunks(
         question,
         top_k=candidate_limit,
-        user_id=ownership_filter["user_id"],
+        user_id=user_id,
     )
 
     fused_results = reciprocal_rank_fusion(
@@ -822,11 +905,7 @@ def get_collection_page(
     limit: int = 500,
     offset: int = 0,
 ) -> dict:
-    """
-    Retrieve one page of vector records without loading embeddings.
-
-    Used by storage reconciliation, not semantic retrieval.
-    """
+    """Retrieve one page of vector records without embeddings."""
 
     if (
         not isinstance(limit, int)
