@@ -641,3 +641,57 @@ def test_chat_requires_authentication(client):
     )
 
     assert response.status_code == 401
+
+
+def test_decode_access_token_rejects_wrong_signing_secret(monkeypatch):
+    monkeypatch.setattr(
+        security,
+        "JWT_SECRET_KEY",
+        "another-test-secret-key-at-least-32-characters-long",
+    )
+    monkeypatch.setattr(security, "JWT_ALGORITHM", "HS256")
+
+    token = security.create_access_token(TEST_USER_ID)
+
+    monkeypatch.setattr(
+        security,
+        "JWT_SECRET_KEY",
+        TEST_SECRET,
+    )
+
+    with pytest.raises(jwt.InvalidTokenError):
+        security.decode_access_token(token)
+
+
+def test_expired_token_is_rejected_by_protected_api(
+    client,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        security,
+        "JWT_SECRET_KEY",
+        TEST_SECRET,
+    )
+    monkeypatch.setattr(
+        security,
+        "JWT_ALGORITHM",
+        "HS256",
+    )
+
+    expired_token = security.create_access_token(
+        TEST_USER_ID,
+        expires_delta=timedelta(seconds=-10),
+    )
+
+    response = client.get(
+        "/api/v1/documents",
+        headers={
+            "Authorization": f"Bearer {expired_token}",
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == (
+        "Invalid or expired authentication token."
+    )
+    assert response.headers["www-authenticate"] == "Bearer"
