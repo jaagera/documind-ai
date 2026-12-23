@@ -335,3 +335,14 @@ def test_document_delete_requires_authentication(client):
     )
 
     assert response.status_code == 401
+
+def test_chat_requires_authentication(client):
+    response = client.post(
+        "/api/v1/chat/ask",
+        json={
+            "question": "What is this document about?",
+            "top_k": 4,
+        },
+    )
+
+    assert response.status_code == 401

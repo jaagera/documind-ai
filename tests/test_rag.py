@@ -413,3 +413,39 @@ def test_distinct_chunks_are_preserved(monkeypatch):
     assert len(sources) == 2
     assert sources[0]["filename"] == "python_guide.txt"
     assert sources[1]["filename"] == "machine_learning.txt"
+
+def test_rag_rejects_another_users_document(monkeypatch):
+    monkeypatch.setattr(
+        rag_service,
+        "GEMINI_API_KEY",
+        "fake-api-key",
+    )
+
+    foreign_match = sample_match()
+    foreign_match["metadata"]["user_id"] = (
+        "00000000-0000-4000-8000-000000000002"
+    )
+
+    configure_fake_search(
+        monkeypatch,
+        [foreign_match],
+    )
+
+    fake_client = Mock()
+
+    monkeypatch.setattr(
+        rag_service.genai,
+        "Client",
+        lambda **kwargs: fake_client,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="ownership verification failed",
+    ):
+        rag_service.answer_question(
+            "What is Python?",
+            user_id=TEST_USER_ID,
+        )
+
+    fake_client.models.generate_content.assert_not_called()
