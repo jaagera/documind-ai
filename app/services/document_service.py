@@ -1,4 +1,3 @@
-
 import re
 import hashlib
 import json
@@ -61,8 +60,11 @@ class DocumentManifestError(RuntimeError):
     """Raised when the document manifest cannot be read safely."""
 
 
-def _validate_user_id(user_id: str) -> str:
+def _validate_user_id(user_id: str | uuid.UUID) -> str:
     """Validate and normalize an authenticated user's UUID."""
+
+    if isinstance(user_id, uuid.UUID):
+        return str(user_id)
 
     if not isinstance(user_id, str) or not user_id.strip():
         raise ValueError("A valid user ID is required.")
