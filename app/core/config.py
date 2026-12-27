@@ -84,6 +84,75 @@ def _float_env(name: str, default: str) -> float:
     return parsed
 
 
+def _storage_paths_env() -> tuple[str, Path, Path]:
+    """
+    Load and validate persistent storage directories.
+
+    Security requirements:
+    - Upload storage must be strictly inside document storage.
+    - ChromaDB must not overlap document storage.
+    - Existing symlinks are resolved before comparison.
+    """
+    chroma_dir = Path(
+        os.getenv(
+            "CHROMA_DIR",
+            str(BASE_DIR / "chroma_db"),
+        )
+    )
+
+    storage_dir = Path(
+        os.getenv(
+            "STORAGE_DIR",
+            str(BASE_DIR / "storage"),
+        )
+    )
+
+    upload_dir = Path(
+        os.getenv(
+            "UPLOAD_DIR",
+            str(storage_dir / "uploads"),
+        )
+    )
+
+    try:
+        chroma_resolved = chroma_dir.resolve()
+        storage_resolved = storage_dir.resolve()
+        upload_resolved = upload_dir.resolve()
+
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            "Storage directories could not be resolved safely."
+        ) from exc
+
+    # ChromaDB and document storage must be independent.
+    if (
+        chroma_resolved == storage_resolved
+        or chroma_resolved in storage_resolved.parents
+        or storage_resolved in chroma_resolved.parents
+    ):
+        raise ValueError(
+            "CHROMA_DIR and STORAGE_DIR must be separate, "
+            "non-overlapping directories."
+        )
+
+    # Upload storage must be a strict descendant of STORAGE_DIR.
+    if (
+        upload_resolved == storage_resolved
+        or storage_resolved not in upload_resolved.parents
+    ):
+        raise ValueError(
+            "UPLOAD_DIR must be strictly inside STORAGE_DIR."
+        )
+
+    # Return resolved paths so the application uses the same
+    # normalized paths that were validated.
+    return (
+        str(chroma_resolved),
+        storage_resolved,
+        upload_resolved,
+    )
+
+
 def _cors_origins_env(
     name: str,
     default: str,
@@ -267,13 +336,14 @@ if not 0.0 <= MAX_RETRIEVAL_DISTANCE <= 2.0:
 
 
 # --------------------------------------------------
-# VECTOR DATABASE
+# VECTOR DATABASE AND DOCUMENT STORAGE
 # --------------------------------------------------
 
-CHROMA_DIR = os.getenv(
-    "CHROMA_DIR",
-    str(BASE_DIR / "chroma_db"),
-)
+(
+    CHROMA_DIR,
+    STORAGE_DIR,
+    UPLOAD_DIR,
+) = _storage_paths_env()
 
 GEMINI_COLLECTION_NAME = os.getenv(
     "GEMINI_COLLECTION_NAME",
@@ -282,25 +352,6 @@ GEMINI_COLLECTION_NAME = os.getenv(
 
 # Compatibility alias for older integrations.
 COLLECTION_NAME = GEMINI_COLLECTION_NAME
-
-
-# --------------------------------------------------
-# DOCUMENT STORAGE
-# --------------------------------------------------
-
-STORAGE_DIR = Path(
-    os.getenv(
-        "STORAGE_DIR",
-        str(BASE_DIR / "storage"),
-    )
-)
-
-UPLOAD_DIR = Path(
-    os.getenv(
-        "UPLOAD_DIR",
-        str(STORAGE_DIR / "uploads"),
-    )
-)
 
 
 # --------------------------------------------------
