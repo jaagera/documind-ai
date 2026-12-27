@@ -1,3 +1,4 @@
+
 from types import SimpleNamespace
 
 import pytest
@@ -5,10 +6,12 @@ import pytest
 from app.rag import vector_store
 
 
+TEST_USER_ID = "00000000-0000-4000-8000-000000000001"
+
+
 # --------------------------------------------------
 # TEST DOUBLES
 # --------------------------------------------------
-
 
 class FakeEmbedder:
     """Simulates an encode-compatible embedding provider."""
@@ -44,7 +47,7 @@ class FakeCollection:
                 {
                     "filename": "sample.txt",
                     "page": 0,
-                    "user_id": "user-1",
+                    "user_id": TEST_USER_ID,
                 }
             ]],
             "distances": [[0.15]],
@@ -87,7 +90,6 @@ class FakeGeminiClient:
 # EXISTING VECTOR STORE TESTS
 # --------------------------------------------------
 
-
 def test_add_chunks_stores_embeddings(monkeypatch):
     embedder = FakeEmbedder()
     collection = FakeCollection()
@@ -99,7 +101,7 @@ def test_add_chunks_stores_embeddings(monkeypatch):
         ["Python is useful."],
         [{"filename": "sample.txt"}],
         ["chunk-1"],
-        user_id="user-1",
+        user_id=TEST_USER_ID,
     )
 
     assert collection.added_data["documents"] == [
@@ -107,7 +109,7 @@ def test_add_chunks_stores_embeddings(monkeypatch):
     ]
     assert collection.added_data["ids"] == ["chunk-1"]
     assert collection.added_data["embeddings"] == [[0.1, 0.2]]
-    assert collection.added_data["metadatas"][0]["user_id"] == "user-1"
+    assert collection.added_data["metadatas"][0]["user_id"] == TEST_USER_ID
 
 
 def test_add_empty_chunks_does_nothing(monkeypatch):
@@ -119,7 +121,7 @@ def test_add_empty_chunks_does_nothing(monkeypatch):
         [],
         [],
         [],
-        user_id="user-1",
+        user_id=TEST_USER_ID,
     )
 
     assert collection.added_data == {}
@@ -135,7 +137,7 @@ def test_search_chunks_returns_matches(monkeypatch):
     results = vector_store.search_chunks(
         "What is Python?",
         top_k=3,
-        user_id="user-1",
+        user_id=TEST_USER_ID,
     )
 
     assert len(results) == 1
@@ -143,7 +145,9 @@ def test_search_chunks_returns_matches(monkeypatch):
     assert results[0]["metadata"]["filename"] == "sample.txt"
     assert results[0]["distance"] == 0.15
     assert collection.query_data["n_results"] == 3
-    assert collection.query_data["where"] == {"user_id": "user-1"}
+    assert collection.query_data["where"] == {
+        "user_id": TEST_USER_ID
+    }
 
 
 def test_delete_document_chunks(monkeypatch):
@@ -153,13 +157,13 @@ def test_delete_document_chunks(monkeypatch):
 
     vector_store.delete_document_chunks(
         "document-123",
-        user_id="user-1",
+        user_id=TEST_USER_ID,
     )
 
     assert collection.deleted_filter == {
         "$and": [
             {"document_id": "document-123"},
-            {"user_id": "user-1"},
+            {"user_id": TEST_USER_ID},
         ]
     }
 
@@ -176,7 +180,6 @@ def test_count_chunks(monkeypatch):
 # --------------------------------------------------
 # GEMINI EMBEDDING TESTS
 # --------------------------------------------------
-
 
 def configure_gemini(monkeypatch, client):
     monkeypatch.setattr(

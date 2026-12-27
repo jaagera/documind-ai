@@ -1,0 +1,11 @@
+DocuMind AI Multi-User Isolation Test
+
+This document belongs exclusively to User A.
+
+Project: DocuMind AI
+Test owner: User A
+
+Secret test phrase: ORANGE ELEPHANT 73921.
+
+The purpose of this document is to verify that DocuMind AI
+can retrieve information belonging to the authenticated user.

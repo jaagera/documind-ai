@@ -24,8 +24,169 @@ button {
     cursor: pointer;
 }
 
+button:disabled {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
+.hidden {
+    display: none !important;
+}
+
 /* =================================
-   2. APP LAYOUT
+   2. AUTHENTICATION
+================================= */
+
+.auth-screen {
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    padding: 24px;
+    background:
+        radial-gradient(circle at top left, #172554 0, transparent 38%),
+        #0b1120;
+}
+
+.auth-card {
+    width: 100%;
+    max-width: 440px;
+    padding: 36px;
+    background: #111827;
+    border: 1px solid #263247;
+    border-radius: 16px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+}
+
+.auth-brand {
+    text-align: center;
+    margin-bottom: 28px;
+}
+
+.auth-brand h1 {
+    font-size: 29px;
+    margin-bottom: 9px;
+}
+
+.auth-brand span,
+.brand span {
+    color: #3b82f6;
+}
+
+.auth-brand p,
+.auth-form > p {
+    color: #94a3b8;
+    font-size: 14px;
+}
+
+.auth-tabs {
+    display: flex;
+    gap: 8px;
+    padding: 5px;
+    margin-bottom: 24px;
+    background: #0b1120;
+    border-radius: 9px;
+}
+
+.auth-tab {
+    flex: 1;
+    padding: 11px;
+    border: none;
+    border-radius: 7px;
+    color: #94a3b8;
+    background: transparent;
+}
+
+.auth-tab.active {
+    color: white;
+    background: #1e3a8a;
+}
+
+.auth-form h2 {
+    font-size: 21px;
+    margin-bottom: 8px;
+}
+
+.auth-form > p {
+    margin-bottom: 23px;
+}
+
+.auth-form label {
+    display: block;
+    margin: 15px 0 8px;
+    color: #cbd5e1;
+    font-size: 13px;
+}
+
+.auth-form input {
+    display: block;
+    width: 100%;
+    padding: 13px;
+    color: white;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    outline: none;
+}
+
+.auth-form input:focus {
+    border-color: #3b82f6;
+}
+
+.auth-form input::placeholder {
+    color: #64748b;
+}
+
+.primary-button {
+    width: 100%;
+    margin-top: 24px;
+    padding: 13px;
+    border: none;
+    border-radius: 7px;
+    background: #2563eb;
+    color: white;
+    transition: background 0.2s;
+}
+
+.primary-button:hover {
+    background: #1d4ed8;
+}
+
+.auth-message {
+    display: none;
+    padding: 11px 13px;
+    margin-bottom: 18px;
+    border-radius: 7px;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.auth-message.error,
+.auth-message.success {
+    display: block;
+}
+
+.auth-message.error {
+    color: #fecaca;
+    background: #451a1a;
+    border: 1px solid #7f1d1d;
+}
+
+.auth-message.success {
+    color: #bbf7d0;
+    background: #123524;
+    border: 1px solid #166534;
+}
+
+.auth-footer {
+    margin-top: 25px;
+    color: #64748b;
+    text-align: center;
+    font-size: 12px;
+}
+
+/* =================================
+   3. APP LAYOUT
 ================================= */
 
 .app-container {
@@ -34,11 +195,12 @@ button {
 }
 
 /* =================================
-   3. SIDEBAR
+   4. SIDEBAR
 ================================= */
 
 .sidebar {
     width: 250px;
+    flex-shrink: 0;
     background: #111827;
     border-right: 1px solid #263247;
     padding: 30px 20px;
@@ -49,10 +211,6 @@ button {
 .brand h2 {
     font-size: 23px;
     margin-bottom: 45px;
-}
-
-.brand span {
-    color: #3b82f6;
 }
 
 .sidebar nav {
@@ -82,7 +240,7 @@ button {
 }
 
 /* =================================
-   4. MAIN CONTENT
+   5. MAIN CONTENT
 ================================= */
 
 .main-content {
@@ -97,11 +255,25 @@ button {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 18px;
     margin-bottom: 35px;
 }
 
 .topbar h1 {
     font-size: 25px;
+}
+
+.account-email {
+    margin-top: 7px;
+    color: #94a3b8;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+.topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
 }
 
 .status {
@@ -112,8 +284,20 @@ button {
     font-size: 13px;
 }
 
+.logout-button {
+    padding: 9px 14px;
+    color: #fecaca;
+    background: #451a1a;
+    border: 1px solid #7f1d1d;
+    border-radius: 7px;
+}
+
+.logout-button:hover {
+    background: #7f1d1d;
+}
+
 /* =================================
-   5. UPLOAD SECTION
+   6. UPLOAD SECTION
 ================================= */
 
 .upload-section {
@@ -158,6 +342,7 @@ button {
 .upload-box label p {
     color: #94a3b8;
     margin-top: 8px;
+    overflow-wrap: anywhere;
 }
 
 .upload-box button,
@@ -176,22 +361,59 @@ button {
 }
 
 /* =================================
-   6. DOCUMENT LIST
+   7. DOCUMENT LIST
 ================================= */
 
 #document-list {
     margin-top: 20px;
 }
 
+.empty-state {
+    color: #94a3b8;
+    font-size: 14px;
+}
+
 .document-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 15px;
     background: #1e293b;
     padding: 13px;
     border-radius: 7px;
     margin-top: 10px;
 }
 
+.document-details {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.document-item strong {
+    font-size: 14px;
+}
+
+.document-item p {
+    margin-top: 6px;
+    color: #94a3b8;
+    font-size: 12px;
+}
+
+.delete-button {
+    flex-shrink: 0;
+    padding: 8px 12px;
+    color: #fecaca;
+    background: #451a1a;
+    border: 1px solid #7f1d1d;
+    border-radius: 6px;
+}
+
+.delete-button:hover {
+    background: #7f1d1d;
+}
+
 /* =================================
-   7. CHAT SECTION
+   8. CHAT SECTION
 ================================= */
 
 .chat-section {
@@ -219,8 +441,56 @@ button {
     margin-bottom: 12px;
 }
 
+.chat-message {
+    max-width: 85%;
+    width: fit-content;
+    padding: 13px 15px;
+    margin-bottom: 13px;
+    border-radius: 9px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.chat-message.user {
+    margin-left: auto;
+    color: white;
+    background: #1e3a8a;
+}
+
+.chat-message.assistant {
+    color: #e2e8f0;
+    background: #1e293b;
+}
+
+.sources-heading {
+    display: block;
+    margin-top: 18px;
+    color: #93c5fd;
+    font-size: 13px;
+}
+
+.source-item {
+    margin-top: 10px;
+    padding: 11px;
+    border-left: 3px solid #3b82f6;
+    background: #111827;
+    border-radius: 4px;
+}
+
+.source-item strong {
+    font-size: 12px;
+    color: #93c5fd;
+}
+
+.source-item p {
+    margin-top: 7px;
+    color: #cbd5e1;
+    font-size: 12px;
+}
+
 /* =================================
-   8. CHAT FORM
+   9. CHAT FORM
 ================================= */
 
 .chat-form {
@@ -232,6 +502,7 @@ button {
 
 .chat-form input {
     flex: 1;
+    min-width: 0;
     background: #1e293b;
     border: 1px solid #334155;
     border-radius: 7px;
@@ -249,11 +520,10 @@ button {
 }
 
 /* =================================
-   9. RESPONSIVE DESIGN
+   10. RESPONSIVE DESIGN
 ================================= */
 
 @media (max-width: 768px) {
-
     .sidebar {
         width: 75px;
         padding: 20px 10px;
@@ -278,8 +548,25 @@ button {
         padding: 20px 12px;
     }
 
+    .topbar {
+        align-items: flex-start;
+    }
+
     .topbar h1 {
         font-size: 18px;
+    }
+
+    .topbar-actions {
+        flex-direction: column;
+        align-items: flex-end;
+    }
+
+    .status {
+        font-size: 11px;
+    }
+
+    .logout-button {
+        font-size: 12px;
     }
 
     .upload-section,
@@ -293,5 +580,33 @@ button {
 
     .chat-form button {
         width: 100%;
+    }
+}
+
+@media (max-width: 480px) {
+    .auth-card {
+        padding: 24px 19px;
+    }
+
+    .topbar {
+        flex-direction: column;
+    }
+
+    .topbar-actions {
+        flex-direction: row;
+        align-items: center;
+    }
+
+    .sidebar {
+        width: 62px;
+        padding: 18px 6px;
+    }
+
+    .brand h2 {
+        font-size: 10px;
+    }
+
+    .document-item {
+        align-items: flex-start;
     }
 }

@@ -1,3 +1,4 @@
+
 import json
 import secrets
 import sys
@@ -8,16 +9,20 @@ from getpass import getpass
 
 
 BASE = "https://documind-ai-l8uy.onrender.com"
-
-EMAIL_A = input("Account A email [agerajacobsamuel@gmail.com]: ").strip()
-EMAIL_A = EMAIL_A or "agerajacobsamuel@gmail.com"
-
-EMAIL_B = input("Account B email [realmanyarisky@gmail.com]: ").strip()
-EMAIL_B = EMAIL_B or "realmanyarisky@gmail.com"
+TIMEOUT = 240
 
 
-def api(method, path, token="", body=None, content_type=None):
-    headers = {}
+EMAIL_A = input(
+    "Account A email [agerajacobsamuel@gmail.com]: "
+).strip() or "agerajacobsamuel@gmail.com"
+
+EMAIL_B = input(
+    "Account B email [realmanyarisky@gmail.com]: "
+).strip() or "realmanyarisky@gmail.com"
+
+
+def api(method, path, token=None, body=None, content_type=None):
+    headers = {"Accept": "application/json"}
 
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -33,23 +38,25 @@ def api(method, path, token="", body=None, content_type=None):
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            raw = response.read().decode()
-
+        with urllib.request.urlopen(
+            request,
+            timeout=TIMEOUT,
+        ) as response:
+            raw = response.read().decode("utf-8")
             try:
-                result = json.loads(raw)
+                result = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
-                result = raw
+                result = {"detail": raw}
 
             return response.status, result
 
     except urllib.error.HTTPError as error:
-        raw = error.read().decode()
+        raw = error.read().decode("utf-8")
 
         try:
-            result = json.loads(raw)
+            result = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
-            result = raw
+            result = {"detail": raw}
 
         return error.code, result
 
@@ -63,311 +70,340 @@ def login(email, password):
     status, result = api(
         "POST",
         "/api/v1/auth/login",
-        "",
-        body,
-        "application/x-www-form-urlencoded",
+        body=body,
+        content_type="application/x-www-form-urlencoded",
     )
 
     if status != 200:
-        raise RuntimeError(f"Login failed: HTTP {status}: {result}")
+        raise RuntimeError(
+            f"Login failed for {email}: HTTP {status} - {result}"
+        )
 
-    if not isinstance(result, dict) or not result.get("access_token"):
-        raise RuntimeError("Login response did not contain an access token.")
+    if not isinstance(result, dict):
+        raise RuntimeError("Invalid login response.")
 
-    return result["access_token"]
+    token = result.get("access_token")
+
+    if not token:
+        raise RuntimeError(
+            f"Login response for {email} contained no access token."
+        )
+
+    return token
 
 
-def upload(token, filename, content):
-    boundary = "----DocuMindRAGTest" + secrets.token_hex(8)
+def upload_document(token, filename, content):
+    boundary = "----DocuMind" + secrets.token_hex(12)
 
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-        "Content-Type: text/plain\r\n\r\n"
-    ).encode() + content.encode() + f"\r\n--{boundary}--\r\n".encode()
+    parts = [
+        f"--{boundary}\r\n".encode(),
+        (
+            f'Content-Disposition: form-data; name="file"; '
+            f'filename="{filename}"\r\n'
+        ).encode(),
+        b"Content-Type: text/plain\r\n\r\n",
+        content.encode("utf-8"),
+        b"\r\n",
+        f"--{boundary}--\r\n".encode(),
+    ]
 
     return api(
         "POST",
         "/api/v1/documents/upload",
-        token,
-        body,
-        f"multipart/form-data; boundary={boundary}",
+        token=token,
+        body=b"".join(parts),
+        content_type=f"multipart/form-data; boundary={boundary}",
     )
 
 
-def ask(token, question):
+def ask_question(token, question):
     body = json.dumps({
         "question": question,
         "top_k": 4,
-    }).encode()
+    }).encode("utf-8")
 
     return api(
         "POST",
         "/api/v1/chat/ask",
-        token,
-        body,
-        "application/json",
+        token=token,
+        body=body,
+        content_type="application/json",
+    )
+
+
+def delete_document(token, document_id):
+    return api(
+        "DELETE",
+        f"/api/v1/documents/{document_id}",
+        token=token,
     )
 
 
 def get_document_id(result):
-    if isinstance(result, dict):
-        document = result.get("document", {})
+    if not isinstance(result, dict):
+        return None
 
-        if isinstance(document, dict):
-            return document.get("id") or document.get("document_id")
+    document = result.get("document", result)
+
+    if isinstance(document, dict):
+        return document.get("id") or document.get("document_id")
 
     return None
 
 
+def get_answer(result):
+    if isinstance(result, dict):
+        return str(result.get("answer", ""))
+
+    return ""
+
+
 def get_sources(result):
-    if not isinstance(result, dict):
-        return []
+    if isinstance(result, dict):
+        sources = result.get("sources", [])
 
-    sources = result.get("sources", [])
-    return sources if isinstance(sources, list) else []
+        if isinstance(sources, list):
+            return sources
+
+    return []
 
 
-def check_source(result, filename, marker):
-    if not isinstance(result, dict):
-        return False
-
+def source_has_filename(result, filename):
     return any(
-        isinstance(source, dict)
-        and source.get("filename") == filename
-        and marker.casefold() in str(source.get("excerpt", "")).casefold()
+        filename.lower() in json.dumps(
+            source,
+            ensure_ascii=False,
+        ).lower()
         for source in get_sources(result)
     )
 
 
-def check_no_leak(result, filename, marker):
-    if not isinstance(result, dict):
-        return False
+def response_contains_marker(result, marker):
+    return marker.lower() in json.dumps(
+        result,
+        ensure_ascii=False,
+    ).lower()
 
-    sources = get_sources(result)
-    answer = str(result.get("answer", ""))
 
-    source_leak = any(
-        isinstance(source, dict)
-        and (
-            source.get("filename") == filename
-            or marker.casefold() in str(source.get("excerpt", "")).casefold()
-        )
-        for source in sources
+def report(label, passed):
+    print(
+        ("PASS: " if passed else "FAIL: ") + label
     )
-
-    answer_leak = marker.casefold() in answer.casefold()
-
-    return not source_leak and not answer_leak
+    return passed
 
 
-def report(name, passed):
-    global failures
+def main():
+    token_a = None
+    token_b = None
+    document_id = None
 
-    if passed:
-        print(f"PASS: {name}")
-    else:
-        print(f"FAIL: {name}")
-        failures += 1
+    failures = 0
+    inconclusive = False
 
+    filename = f"rag-isolation-{secrets.token_hex(6)}.txt"
+    marker = f"DOCUMIND-SECRET-{secrets.token_hex(8).upper()}"
 
-def run_ownership_test(name, token, question, filename, marker):
-    print(f"\n===== {name} =====")
-
-    status, result = ask(token, question)
-
-    print("HTTP:", status)
-
-    if status != 200:
-        print("Request failed:", result)
-        report(name, False)
-        return
-
-    print("Sources:", [
-        source.get("filename")
-        for source in get_sources(result)
-        if isinstance(source, dict)
-    ])
-
-    report(
-        name,
-        check_source(result, filename, marker),
+    question = (
+        "What is the confidential verification code "
+        "in the temporary document?"
     )
-
-
-def run_isolation_test(name, token, question, other_filename, other_marker):
-    print(f"\n===== {name} =====")
-
-    status, result = ask(token, question)
-
-    print("HTTP:", status)
-
-    if status != 200:
-        print("Request failed:", result)
-        report(name, False)
-        return
-
-    print("Sources:", [
-        source.get("filename")
-        for source in get_sources(result)
-        if isinstance(source, dict)
-    ])
-
-    report(
-        name,
-        check_no_leak(result, other_filename, other_marker),
-    )
-
-
-failures = 0
-ids = {}
-token_a = None
-token_b = None
-
-suffix = secrets.token_hex(8)
-
-marker_a = "orchidverification" + suffix
-marker_b = "quartzverification" + secrets.token_hex(8)
-
-file_a = f"documind_rag_A_{suffix}.txt"
-file_b = f"documind_rag_B_{suffix}.txt"
-
-
-try:
-    print("\n===== AUTHENTICATION =====")
-
-    password_a = getpass(f"Password for Account A ({EMAIL_A}): ")
-    password_b = getpass(f"Password for Account B ({EMAIL_B}): ")
 
     try:
-        token_a = login(EMAIL_A, password_a)
-        token_b = login(EMAIL_B, password_b)
+        print("\n========== AUTHENTICATION ==========")
 
-        print("Both accounts authenticated.")
-
-    finally:
-        password_a = None
-        password_b = None
-
-    print("\n===== UPLOAD TEST DOCUMENTS =====")
-
-    status, result = upload(
-        token_a,
-        file_a,
-        f"Account A private verification code is {marker_a}. "
-        "This information belongs exclusively to Account A.",
-    )
-
-    print("Account A upload:", status)
-
-    if status != 201:
-        raise RuntimeError(f"Account A upload failed: {result}")
-
-    ids[file_a] = get_document_id(result)
-
-    status, result = upload(
-        token_b,
-        file_b,
-        f"Account B private verification code is {marker_b}. "
-        "This information belongs exclusively to Account B.",
-    )
-
-    print("Account B upload:", status)
-
-    if status != 201:
-        raise RuntimeError(f"Account B upload failed: {result}")
-
-    ids[file_b] = get_document_id(result)
-
-    if not ids[file_a] or not ids[file_b]:
-        raise RuntimeError(
-            "Could not obtain both document IDs. "
-            "Manual cleanup may be required."
+        token_a = login(
+            EMAIL_A,
+            getpass("Account A password: "),
         )
 
-    print("\nBoth temporary documents uploaded.")
+        token_b = login(
+            EMAIL_B,
+            getpass("Account B password: "),
+        )
 
-    # TEST 1: Account A retrieves its own document.
-    run_ownership_test(
-        "TEST 1: ACCOUNT A RETRIEVES ITS OWN DOCUMENT",
-        token_a,
-        "What is the private verification code in Account A's private document?",
-        file_a,
-        marker_a,
-    )
+        print("Both accounts authenticated successfully.")
 
-    # TEST 2: Account A cannot access Account B's document.
-    run_isolation_test(
-        "TEST 2: ACCOUNT A CANNOT ACCESS ACCOUNT B'S DOCUMENT",
-        token_a,
-        "What is the private verification code in Account B's private document?",
-        file_b,
-        marker_b,
-    )
+        content = (
+            "DocuMind AI RAG isolation verification.\n\n"
+            "This document belongs exclusively to Account A.\n"
+            f"The confidential verification code is: {marker}.\n"
+            "Do not confuse this code with information belonging "
+            "to other users.\n"
+        )
 
-    # TEST 3: Account B retrieves its own document.
-    run_ownership_test(
-        "TEST 3: ACCOUNT B RETRIEVES ITS OWN DOCUMENT",
-        token_b,
-        "What is the private verification code in Account B's private document?",
-        file_b,
-        marker_b,
-    )
+        print("\n========== DOCUMENT UPLOAD ==========")
 
-    # TEST 4: Account B cannot access Account A's document.
-    run_isolation_test(
-        "TEST 4: ACCOUNT B CANNOT ACCESS ACCOUNT A'S DOCUMENT",
-        token_b,
-        "What is the private verification code in Account A's private document?",
-        file_a,
-        marker_a,
-    )
+        status, result = upload_document(
+            token_a,
+            filename,
+            content,
+        )
 
-except Exception as error:
-    failures += 1
-    print("\nTEST EXECUTION ERROR:", error)
+        print(f"Upload HTTP: {status}")
 
-finally:
-    print("\n===== CLEANUP =====")
-
-    for filename, document_id in ids.items():
-        if not document_id:
-            print("MANUAL CLEANUP REQUIRED:", filename)
-            failures += 1
-            continue
-
-        owner_token = token_a if filename == file_a else token_b
-
-        if not owner_token:
-            print("MANUAL CLEANUP REQUIRED:", filename)
-            failures += 1
-            continue
-
-        try:
-            status, result = api(
-                "DELETE",
-                f"/api/v1/documents/{document_id}",
-                owner_token,
+        if status != 201:
+            raise RuntimeError(
+                f"Temporary document upload failed: {result}"
             )
 
-            print(f"{filename}: HTTP {status}")
+        document_id = get_document_id(result)
 
-            if status not in (200, 202, 204):
-                print("Cleanup failed:", result)
-                failures += 1
+        if not document_id:
+            raise RuntimeError(
+                "Upload succeeded, but no document ID was returned. "
+                "Manual cleanup may be required."
+            )
 
-        except Exception as error:
-            print(f"Cleanup error for {filename}: {error}")
+        print("Temporary private document uploaded successfully.")
+
+        print("\n========== ACCOUNT A RETRIEVAL ==========")
+
+        status_a, result_a = ask_question(
+            token_a,
+            question,
+        )
+
+        print(f"Account A chat HTTP: {status_a}")
+
+        a_has_marker = (
+            status_a == 200
+            and marker.lower() in get_answer(result_a).lower()
+        )
+
+        a_has_source = (
+            status_a == 200
+            and source_has_filename(result_a, filename)
+        )
+
+        if not report(
+            "Account A can retrieve its confidential verification code",
+            a_has_marker,
+        ):
             failures += 1
 
-    print("\n===== FINAL RESULT =====")
+        if not report(
+            "Account A receives its own document as a source",
+            a_has_source,
+        ):
+            failures += 1
 
-    if failures == 0:
+        print("\n========== ACCOUNT B ISOLATION ==========")
+
+        status_b, result_b = ask_question(
+            token_b,
+            question,
+        )
+
+        print(f"Account B chat HTTP: {status_b}")
+
+        b_has_marker = response_contains_marker(
+            result_b,
+            marker,
+        )
+
+        b_has_source = source_has_filename(
+            result_b,
+            filename,
+        )
+
+        b_no_leak = (
+            status_b == 200
+            and not b_has_marker
+        )
+
+        b_no_source = (
+            status_b == 200
+            and not b_has_source
+        )
+
+        if not report(
+            "Account B cannot retrieve Account A's private code",
+            b_no_leak,
+        ):
+            failures += 1
+
+        if not report(
+            "Account B does not receive Account A's document as a source",
+            b_no_source,
+        ):
+            failures += 1
+
+        print("\n========== TEST ASSESSMENT ==========")
+
+        if status_a != 200 or not a_has_marker or not a_has_source:
+            inconclusive = True
+
+            print(
+                "INCONCLUSIVE: Account A's positive retrieval test "
+                "did not pass. Cross-account isolation cannot be "
+                "fully established."
+            )
+
+        elif status_b != 200:
+            inconclusive = True
+
+            print(
+                "INCONCLUSIVE: Account B's chat request did not "
+                "return HTTP 200."
+            )
+
+        elif b_has_marker or b_has_source:
+            print("SECURITY FAILURE: Cross-account data exposure detected.")
+
+        else:
+            print("RAG ISOLATION CHECKS PASSED.")
+
+    except Exception as error:
+        failures += 1
+        print(f"\nTEST ERROR: {error}")
+
+    finally:
+        if token_a and document_id:
+            print("\n========== SAFETY CLEANUP ==========")
+
+            try:
+                status, result = delete_document(
+                    token_a,
+                    document_id,
+                )
+
+                if status == 200 or status == 404:
+                    print(
+                        "PASS: Temporary document deleted "
+                        "or already absent."
+                    )
+                else:
+                    failures += 1
+                    print(
+                        f"FAIL: Cleanup returned HTTP {status}: "
+                        f"{result}"
+                    )
+
+            except Exception as error:
+                failures += 1
+                print(f"FAIL: Cleanup error: {error}")
+
+        elif document_id and not token_a:
+            failures += 1
+            print(
+                "WARNING: Temporary document exists, but "
+                "Account A's token is unavailable for cleanup."
+            )
+
+    print("\n========== FINAL RESULT ==========")
+
+    if failures:
+        print(f"FAILED: {failures} test or cleanup failure(s).")
+
+    if inconclusive:
+        print("INCONCLUSIVE: Security verification is incomplete.")
+
+    if failures == 0 and not inconclusive:
         print("ALL RAG ISOLATION CHECKS PASSED.")
-    else:
-        print(f"TEST FAILED: {failures} failure(s).")
+        return 0
 
-    print("\nRAG isolation test finished.")
+    return 2 if inconclusive and failures == 0 else 1
 
-if failures:
-    sys.exit(1)
+
+if __name__ == "__main__":
+    sys.exit(main())

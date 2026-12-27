@@ -4,27 +4,110 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
     <meta name="description" content="DocuMind AI - Your intelligent document assistant">
-
     <title>DocuMind AI | Document Assistant</title>
-
     <link rel="stylesheet" href="css/style.css">
 </head>
 
 <body>
+    <div id="auth-screen" class="auth-screen">
+        <div class="auth-card">
+            <div class="auth-brand">
+                <h1>DocuMind <span>AI</span></h1>
+                <p>Your intelligent document assistant</p>
+            </div>
 
-    <div class="app-container">
+            <div class="auth-tabs">
+                <button type="button" id="login-tab" class="auth-tab active">
+                    Sign in
+                </button>
+                <button type="button" id="register-tab" class="auth-tab">
+                    Create account
+                </button>
+            </div>
 
-        <!-- Sidebar -->
+            <div id="auth-message" class="auth-message" role="alert" aria-live="polite"></div>
+
+            <form id="login-form" class="auth-form">
+                <h2>Welcome back</h2>
+                <p>Sign in to access your documents.</p>
+
+                <label for="login-email">Email address</label>
+                <input
+                    type="email"
+                    id="login-email"
+                    autocomplete="email"
+                    placeholder="you@example.com"
+                    required
+                >
+
+                <label for="login-password">Password</label>
+                <input
+                    type="password"
+                    id="login-password"
+                    autocomplete="current-password"
+                    placeholder="Enter your password"
+                    required
+                >
+
+                <button type="submit" id="login-button" class="primary-button">
+                    Sign in
+                </button>
+            </form>
+
+            <form id="register-form" class="auth-form hidden">
+                <h2>Create your account</h2>
+                <p>Register to start managing your documents.</p>
+
+                <label for="register-email">Email address</label>
+                <input
+                    type="email"
+                    id="register-email"
+                    autocomplete="email"
+                    placeholder="you@example.com"
+                    required
+                >
+
+                <label for="register-password">Password</label>
+                <input
+                    type="password"
+                    id="register-password"
+                    autocomplete="new-password"
+                    minlength="12"
+                    maxlength="128"
+                    placeholder="At least 12 characters"
+                    required
+                >
+
+                <label for="confirm-password">Confirm password</label>
+                <input
+                    type="password"
+                    id="confirm-password"
+                    autocomplete="new-password"
+                    minlength="12"
+                    maxlength="128"
+                    placeholder="Enter your password again"
+                    required
+                >
+
+                <button type="submit" id="register-button" class="primary-button">
+                    Create account
+                </button>
+            </form>
+
+            <p class="auth-footer">Powered by DocuMind AI</p>
+        </div>
+    </div>
+
+    <div id="app-screen" class="app-container hidden">
         <aside class="sidebar">
             <div class="brand">
                 <h2>DocuMind <span>AI</span></h2>
             </div>
 
             <nav>
-                <a href="#" class="nav-link active">Chat</a>
-                <a href="#" class="nav-link">Documents</a>
+                <a href="#chat-section" class="nav-link active">Chat</a>
+                <a href="#documents-section" class="nav-link">Documents</a>
             </nav>
 
             <div class="sidebar-bottom">
@@ -32,18 +115,23 @@
             </div>
         </aside>
 
-        <!-- Main Content -->
         <main class="main-content">
-
             <header class="topbar">
-                <h1>Document Assistant</h1>
-                <span class="status">AI Assistant</span>
+                <div>
+                    <h1>Document Assistant</h1>
+                    <p id="account-email" class="account-email"></p>
+                </div>
+
+                <div class="topbar-actions">
+                    <span class="status">AI Assistant</span>
+                    <button type="button" id="logout-button" class="logout-button">
+                        Sign out
+                    </button>
+                </div>
             </header>
 
-            <!-- Document Upload -->
-            <section class="upload-section">
+            <section id="documents-section" class="upload-section">
                 <h2>Your Documents</h2>
-
                 <p>Upload documents to start asking questions.</p>
 
                 <div class="upload-box">
@@ -56,28 +144,26 @@
 
                     <label for="document-input">
                         <span>+</span>
-                        <p>Choose a PDF or TXT document</p>
+                        <p id="selected-file">Choose a PDF or TXT document</p>
                     </label>
 
-                    <button id="upload-button">
+                    <button type="button" id="upload-button">
                         Upload Document
                     </button>
                 </div>
 
-                <div id="document-list">
-                    <!-- Uploaded documents will appear here -->
+                <div id="document-list" aria-live="polite">
+                    <p>Loading your documents...</p>
                 </div>
             </section>
 
-            <!-- Chat Interface -->
-            <section class="chat-section">
-
+            <section id="chat-section" class="chat-section">
                 <div class="chat-header">
                     <h2>Ask Your Documents</h2>
                     <p>Get answers based on your uploaded content.</p>
                 </div>
 
-                <div id="chat-messages" class="chat-messages">
+                <div id="chat-messages" class="chat-messages" aria-live="polite">
                     <div class="welcome-message">
                         <h3>Welcome to DocuMind AI!</h3>
                         <p>
@@ -88,27 +174,23 @@
                 </div>
 
                 <form id="chat-form" class="chat-form">
-
                     <input
                         type="text"
                         id="question-input"
                         placeholder="Ask a question about your documents..."
+                        minlength="3"
+                        maxlength="2000"
                         required
                     >
 
                     <button type="submit" id="send-button">
                         Send
                     </button>
-
                 </form>
-
             </section>
-
         </main>
-
     </div>
 
     <script src="js/app.js"></script>
-
 </body>
 </html>
