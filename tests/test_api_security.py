@@ -1,7 +1,10 @@
+from types import SimpleNamespace
+
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app.api.routes import documents, chat
+from app.core.security import get_current_active_user
 
 
 def test_unexpected_upload_error_does_not_leak_internal_details(
@@ -344,5 +347,140 @@ def test_chat_requires_authentication(client):
             "top_k": 4,
         },
     )
+
+    assert response.status_code == 401
+
+
+# --------------------------------------------------
+# TWO-ACCOUNT API ISOLATION TESTS
+# --------------------------------------------------
+
+def test_two_authenticated_users_have_isolated_document_lists_and_deletion(
+    monkeypatch,
+    authenticated_client,
+):
+    user_a_id = "00000000-0000-4000-8000-000000000001"
+    user_b_id = "00000000-0000-4000-8000-000000000002"
+
+    user_a = SimpleNamespace(
+        id=user_a_id,
+        is_active=True,
+    )
+
+    user_b = SimpleNamespace(
+        id=user_b_id,
+        is_active=True,
+    )
+
+    stored_documents = [
+        {
+            "id": "private-document-a",
+            "user_id": user_a_id,
+            "filename": "account-a-private.txt",
+        },
+        {
+            "id": "private-document-b",
+            "user_id": user_b_id,
+            "filename": "account-b-private.txt",
+        },
+    ]
+
+    def fake_list_documents(*, user_id):
+        return [
+            document.copy()
+            for document in stored_documents
+            if document["user_id"] == user_id
+        ]
+
+    def fake_remove_document(document_id, *, user_id):
+        for index, document in enumerate(stored_documents):
+            if (
+                document["id"] == document_id
+                and document["user_id"] == user_id
+            ):
+                stored_documents.pop(index)
+                return True
+
+        return False
+
+    monkeypatch.setattr(
+        documents,
+        "list_documents",
+        fake_list_documents,
+    )
+
+    monkeypatch.setattr(
+        documents,
+        "remove_document",
+        fake_remove_document,
+    )
+
+    # Authenticate as Account A.
+    app.dependency_overrides[
+        get_current_active_user
+    ] = lambda: user_a
+
+    response_a = authenticated_client.get(
+        "/api/v1/documents"
+    )
+
+    assert response_a.status_code == 200
+
+    account_a_documents = response_a.json()["documents"]
+
+    assert len(account_a_documents) == 1
+    assert account_a_documents[0]["id"] == (
+        "private-document-a"
+    )
+
+    # Switch authentication to Account B.
+    app.dependency_overrides[
+        get_current_active_user
+    ] = lambda: user_b
+
+    response_b = authenticated_client.get(
+        "/api/v1/documents"
+    )
+
+    assert response_b.status_code == 200
+
+    account_b_documents = response_b.json()["documents"]
+
+    assert len(account_b_documents) == 1
+    assert account_b_documents[0]["id"] == (
+        "private-document-b"
+    )
+
+    # Account B attempts to delete Account A's document.
+    delete_response = authenticated_client.delete(
+        "/api/v1/documents/private-document-a"
+    )
+
+    assert delete_response.status_code == 404
+    assert delete_response.json() == {
+        "detail": "Document not found."
+    }
+
+    # Verify Account A's document still exists.
+    app.dependency_overrides[
+        get_current_active_user
+    ] = lambda: user_a
+
+    final_response = authenticated_client.get(
+        "/api/v1/documents"
+    )
+
+    assert final_response.status_code == 200
+
+    remaining_documents = final_response.json()["documents"]
+
+    assert len(remaining_documents) == 1
+    assert remaining_documents[0]["id"] == (
+        "private-document-a"
+    )
+
+
+def test_document_list_requires_authentication(client):
+    response = client.get("/api/v1/documents")
 
     assert response.status_code == 401
