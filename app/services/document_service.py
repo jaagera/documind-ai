@@ -1,10 +1,13 @@
-import re
+
+import errno
 import hashlib
 import json
 import logging
 import os
-import tempfile
+import re
+import stat
 import uuid
+
 from functools import wraps
 from pathlib import Path
 from threading import RLock
@@ -21,24 +24,48 @@ from app.core.config import (
     UPLOAD_DIR,
 )
 from app.rag.chunker import split_text
-from app.rag.vector_store import add_chunks
-
+from app.rag.vector_store import (
+    add_chunks,
+    delete_document_chunks,
+    get_document_chunks,
+    restore_document_chunks,
+)
 
 logger = logging.getLogger(__name__)
 
-MANIFEST_PATH = STORAGE_DIR / "documents.json"
-ALLOWED_EXTENSIONS = {".txt", ".pdf"}
+MANIFEST_PATH = Path(STORAGE_DIR) / "documents.json"
 
-WINDOWS_RESERVED_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
+DOCUMENT_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
+SHA256_PATTERN = re.compile(r"^[a-f0-9]{64}$")
+
+ALLOWED_EXTENSIONS = {
+    ".txt": "txt",
+    ".pdf": "pdf",
 }
 
-_document_operation_lock = RLock()
+_DOCUMENT_LOCK = RLock()
+
+# Capture original OS function references and capabilities at import time.
+# This keeps capability detection stable when tests temporarily monkeypatch
+# os.unlink or os.rename.
+_ORIGINAL_OS_OPEN = os.open
+_ORIGINAL_OS_STAT = os.stat
+_ORIGINAL_OS_UNLINK = os.unlink
+_ORIGINAL_OS_RENAME = os.rename
+_ORIGINAL_OS_MKDIR = os.mkdir
+
+_SECURE_DIR_FD_FUNCTIONS = frozenset(os.supports_dir_fd)
+_SECURE_FOLLOW_SYMLINK_FUNCTIONS = frozenset(
+    os.supports_follow_symlinks
+)
+
+
+class DocumentManifestError(Exception):
+    """Raised when the document manifest is invalid or inaccessible."""
+
+
+class DuplicateDocumentError(ValueError):
+    """Raised when a user uploads a document with duplicate content."""
 
 
 def _synchronized_document_operation(function):
@@ -46,382 +73,734 @@ def _synchronized_document_operation(function):
 
     @wraps(function)
     def wrapper(*args, **kwargs):
-        with _document_operation_lock:
+        with _DOCUMENT_LOCK:
             return function(*args, **kwargs)
 
     return wrapper
 
 
-class DuplicateDocumentError(ValueError):
-    """Raised when identical document content already exists."""
+# --------------------------------------------------
+# FILESYSTEM SECURITY
+# --------------------------------------------------
+
+def _secure_filesystem_supported(*, create=False):
+    """Check whether required secure POSIX filesystem operations exist."""
+
+    if os.name != "posix":
+        return False
+
+    if not all(
+        hasattr(os, name)
+        for name in ("O_DIRECTORY", "O_NOFOLLOW")
+    ):
+        return False
+
+    required_functions = {
+        _ORIGINAL_OS_OPEN,
+        _ORIGINAL_OS_STAT,
+        _ORIGINAL_OS_UNLINK,
+        _ORIGINAL_OS_RENAME,
+    }
+
+    if create:
+        required_functions.add(_ORIGINAL_OS_MKDIR)
+
+    if not required_functions.issubset(_SECURE_DIR_FD_FUNCTIONS):
+        return False
+
+    if (
+        _ORIGINAL_OS_STAT
+        not in _SECURE_FOLLOW_SYMLINK_FUNCTIONS
+    ):
+        return False
+
+    return True
 
 
-class DocumentManifestError(RuntimeError):
-    """Raised when the document manifest cannot be read safely."""
+def _directory_flags():
+    """Return safe flags for opening a directory."""
+
+    return (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+    )
 
 
-def _validate_user_id(user_id: str | uuid.UUID) -> str:
-    """Validate and normalize an authenticated user's UUID."""
+def _open_directory(path: Path, *, create=False):
+    """Open a directory by walking each component without following symlinks."""
 
-    if isinstance(user_id, uuid.UUID):
-        return str(user_id)
+    if not _secure_filesystem_supported(create=create):
+        raise OSError(
+            errno.ENOTSUP,
+            "Required secure POSIX filesystem operations are unavailable.",
+        )
 
-    if not isinstance(user_id, str) or not user_id.strip():
-        raise ValueError("A valid user ID is required.")
+    path = Path(os.path.abspath(path))
+    current_fd = os.open("/", _directory_flags())
 
     try:
-        return str(uuid.UUID(user_id))
-    except (ValueError, TypeError, AttributeError):
-        raise ValueError("A valid user ID is required.") from None
+        for part in path.parts[1:]:
+            if not part:
+                continue
+
+            try:
+                next_fd = os.open(
+                    part,
+                    _directory_flags(),
+                    dir_fd=current_fd,
+                )
+
+            except FileNotFoundError:
+                if not create:
+                    raise
+
+                try:
+                    os.mkdir(
+                        part,
+                        mode=0o700,
+                        dir_fd=current_fd,
+                    )
+                except FileExistsError:
+                    pass
+
+                next_fd = os.open(
+                    part,
+                    _directory_flags(),
+                    dir_fd=current_fd,
+                )
+
+            os.close(current_fd)
+            current_fd = next_fd
+
+        return current_fd
+
+    except Exception:
+        os.close(current_fd)
+        raise
 
 
-def _validate_manifest_documents(documents: list[dict]) -> None:
-    """
-    Validate document manifest records before reading or writing.
+def _ensure_directory(path: Path):
+    """Create a directory securely if it does not already exist."""
 
-    Supports legacy records without user_id, file_type or content_hash.
-    Legacy documents without user_id remain unowned.
-    """
+    directory_fd = _open_directory(path, create=True)
+    os.close(directory_fd)
+
+
+def _open_regular_file(path: Path, flags=os.O_RDONLY):
+    """Open a regular file without following symlinks."""
+
+    path = Path(path)
+    parent_fd = _open_directory(path.parent)
+
+    try:
+        safe_flags = (
+            flags
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+
+        file_fd = os.open(
+            path.name,
+            safe_flags,
+            dir_fd=parent_fd,
+        )
+
+        try:
+            file_stat = os.fstat(file_fd)
+
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise OSError(
+                    errno.EINVAL,
+                    f"Expected a regular file: {path.name}",
+                )
+
+            access_mode = flags & os.O_ACCMODE
+
+            if access_mode == os.O_RDONLY:
+                mode = "rb"
+            elif access_mode == os.O_WRONLY:
+                mode = "wb"
+            else:
+                mode = "r+b"
+
+            return os.fdopen(file_fd, mode)
+
+        except Exception:
+            os.close(file_fd)
+            raise
+
+    finally:
+        os.close(parent_fd)
+
+
+def _read_regular_file(path: Path) -> bytes:
+    """Read a regular file without following symlinks."""
+
+    with _open_regular_file(path, os.O_RDONLY) as file_obj:
+        return file_obj.read()
+
+
+def _create_regular_file(path: Path, content: bytes):
+    """Create a new regular file exclusively and write its contents."""
+
+    path = Path(path)
+    parent_fd = _open_directory(path.parent, create=True)
+
+    file_fd = None
+    created_stat = None
+
+    try:
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+
+        file_fd = os.open(
+            path.name,
+            flags,
+            0o600,
+            dir_fd=parent_fd,
+        )
+
+        created_stat = os.fstat(file_fd)
+
+        if not stat.S_ISREG(created_stat.st_mode):
+            raise OSError(
+                errno.EINVAL,
+                "Created file is not a regular file.",
+            )
+
+        file_obj = os.fdopen(file_fd, "wb")
+        file_fd = None
+
+        with file_obj:
+            file_obj.write(content)
+            file_obj.flush()
+            os.fsync(file_obj.fileno())
+
+    except Exception:
+        if file_fd is not None:
+            os.close(file_fd)
+
+        if created_stat is not None:
+            try:
+                current_stat = os.stat(
+                    path.name,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+
+                if (
+                    stat.S_ISREG(current_stat.st_mode)
+                    and current_stat.st_ino == created_stat.st_ino
+                    and current_stat.st_dev == created_stat.st_dev
+                ):
+                    os.unlink(
+                        path.name,
+                        dir_fd=parent_fd,
+                    )
+
+            except FileNotFoundError:
+                pass
+
+        raise
+
+    finally:
+        os.close(parent_fd)
+
+
+def _unlink_regular_file(path: Path):
+    """Remove a regular file without following symlinks."""
+
+    path = Path(path)
+    parent_fd = _open_directory(path.parent)
+
+    try:
+        file_stat = os.stat(
+            path.name,
+            dir_fd=parent_fd,
+            follow_symlinks=False,
+        )
+
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise OSError(
+                errno.EINVAL,
+                f"Refusing to remove a non-regular file: {path.name}",
+            )
+
+        os.unlink(
+            path.name,
+            dir_fd=parent_fd,
+        )
+
+    finally:
+        os.close(parent_fd)
+
+
+# --------------------------------------------------
+# VALIDATION
+# --------------------------------------------------
+
+def _validate_user_id(user_id: str) -> str:
+    """Validate and normalize a user UUID."""
+
+    try:
+        return str(uuid.UUID(str(user_id)))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("A valid user_id is required.") from exc
+
+
+def _validate_document_id(document_id: str) -> str:
+    """Validate a document identifier."""
+
+    document_id = str(document_id)
+
+    if not DOCUMENT_ID_PATTERN.fullmatch(document_id):
+        raise ValueError("Invalid document ID.")
+
+    return document_id
+
+
+def _validate_filename(filename: str) -> str:
+    """Validate an uploaded filename."""
+
+    if not isinstance(filename, str):
+        raise ValueError("Invalid filename.")
+
+    if not filename or len(filename) > 255:
+        raise ValueError("Invalid filename.")
+
+    if filename != filename.strip():
+        raise ValueError("Invalid filename.")
+
+    if filename in {".", ".."}:
+        raise ValueError("Invalid filename.")
+
+    if "/" in filename or "\\" in filename or "\x00" in filename:
+        raise ValueError("Invalid filename.")
+
+    if any(ord(character) < 32 for character in filename):
+        raise ValueError("Filename contains invalid characters.")
+
+    # Reject characters prohibited in Windows filenames too.
+    if any(character in filename for character in '<>:"|?*'):
+        raise ValueError("Filename contains invalid characters.")
+
+    if filename.startswith(".") or filename.endswith((".", " ")):
+        raise ValueError("Invalid filename.")
+
+    reserved_names = {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+
+    if Path(filename).stem.upper() in reserved_names:
+        raise ValueError("Reserved filename is not allowed.")
+
+    return filename
+
+
+def _validate_file_type(filename: str, file_type: str) -> str:
+    """Validate supported file types and filename extensions."""
+
+    extension = Path(filename).suffix.lower()
+    expected_type = ALLOWED_EXTENSIONS.get(extension)
+
+    if expected_type is None:
+        raise ValueError("Only TXT and PDF files are supported.")
+
+    if file_type.lower() != expected_type:
+        raise ValueError(
+            "The uploaded file extension does not match its file type."
+        )
+
+    return expected_type
+
+
+# --------------------------------------------------
+# MANIFEST VALIDATION
+# --------------------------------------------------
+
+def _validate_manifest_documents(documents):
+    """Validate manifest records before they are used."""
 
     if not isinstance(documents, list):
-        raise ValueError("Document manifest must be a list.")
+        raise DocumentManifestError(
+            "Document manifest must contain a list."
+        )
 
+    validated = []
     seen_ids = set()
 
-    for index, document in enumerate(documents):
+    for document in documents:
         if not isinstance(document, dict):
-            raise ValueError(
-                f"Document record at index {index} must be an object."
+            raise DocumentManifestError(
+                "Invalid document manifest entry."
             )
 
         document_id = document.get("id")
 
         if (
             not isinstance(document_id, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]+", document_id)
+            or not DOCUMENT_ID_PATTERN.fullmatch(document_id)
         ):
-            raise ValueError(
-                f"Document at index {index} has an invalid ID."
-            )
-
-        if document_id.upper() in WINDOWS_RESERVED_NAMES:
-            raise ValueError(
-                f"Document at index {index} has a reserved ID."
+            raise DocumentManifestError(
+                "Invalid document ID in manifest."
             )
 
         if document_id in seen_ids:
-            raise ValueError(f"Duplicate document ID: {document_id}")
+            raise DocumentManifestError(
+                "Duplicate document ID in manifest."
+            )
 
         seen_ids.add(document_id)
 
-        # Missing or null user_id is permitted only for legacy records.
+        try:
+            filename = _validate_filename(
+                document.get("filename")
+            )
+        except (ValueError, TypeError) as exc:
+            raise DocumentManifestError(
+                "Invalid filename in manifest."
+            ) from exc
+
+        extension = Path(filename).suffix.lower()
+
+        if extension not in ALLOWED_EXTENSIONS:
+            raise DocumentManifestError(
+                "Unsupported file extension in manifest."
+            )
+
+        file_type = document.get("file_type")
+
+        if (
+            file_type is not None
+            and file_type != ALLOWED_EXTENSIONS[extension]
+        ):
+            raise DocumentManifestError(
+                "File type does not match filename extension."
+            )
+
         owner_id = document.get("user_id")
 
         if owner_id is not None:
             try:
                 normalized_owner_id = _validate_user_id(owner_id)
-            except ValueError:
-                raise ValueError(
-                    f"Document {document_id} has an invalid user ID."
-                ) from None
+            except ValueError as exc:
+                raise DocumentManifestError(
+                    "Invalid user ID in manifest."
+                ) from exc
 
             if normalized_owner_id != owner_id:
-                raise ValueError(
-                    f"Document {document_id} has a non-normalized user ID."
-                )
-
-        filename = document.get("filename")
-
-        reserved_name = (
-            filename.split(".", 1)[0].rstrip(" .").upper()
-            if isinstance(filename, str)
-            else ""
-        )
-
-        if (
-            not isinstance(filename, str)
-            or not filename.strip()
-            or filename.endswith((" ", "."))
-            or filename in {".", ".."}
-            or "/" in filename
-            or "\\" in filename
-            or any(character in '<>:"/\\|?*' for character in filename)
-            or any(ord(character) < 32 for character in filename)
-            or Path(filename).name != filename
-            or reserved_name in WINDOWS_RESERVED_NAMES
-        ):
-            raise ValueError(
-                f"Document {document_id} has an unsafe filename."
-            )
-
-        suffix = Path(filename).suffix.lower()
-
-        if suffix not in ALLOWED_EXTENSIONS:
-            raise ValueError(
-                f"Document {document_id} has an unsupported filename extension."
-            )
-
-        if "file_type" in document:
-            file_type = document["file_type"]
-
-            if (
-                not isinstance(file_type, str)
-                or file_type not in {"pdf", "txt"}
-            ):
-                raise ValueError(
-                    f"Document {document_id} has an invalid file type."
-                )
-
-            if suffix != f".{file_type}":
-                raise ValueError(
-                    f"Document {document_id} has a mismatched file type."
+                raise DocumentManifestError(
+                    "User ID in manifest is not normalized."
                 )
 
         for field in ("pages", "chunks"):
-            if field in document:
-                value = document[field]
+            value = document.get(field)
 
-                if (
-                    isinstance(value, bool)
-                    or not isinstance(value, int)
-                    or value <= 0
-                ):
-                    raise ValueError(
-                        f"Document {document_id} has an invalid {field} value."
-                    )
-
-        if "content_hash" in document:
-            content_hash = document["content_hash"]
-
-            if (
-                not isinstance(content_hash, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", content_hash)
+            if value is not None and (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 1
             ):
-                raise ValueError(
-                    f"Document {document_id} has an invalid content hash."
+                raise DocumentManifestError(
+                    f"Invalid {field} value in manifest."
                 )
+
+        content_hash = document.get("sha256")
+
+        if content_hash is not None and (
+            not isinstance(content_hash, str)
+            or not SHA256_PATTERN.fullmatch(content_hash)
+        ):
+            raise DocumentManifestError(
+                "Invalid SHA-256 hash in manifest."
+            )
+
+        validated.append(dict(document))
+
+    return validated
 
 
 # --------------------------------------------------
-# DOCUMENT MANIFEST
+# MANIFEST STORAGE
 # --------------------------------------------------
 
 @_synchronized_document_operation
-def _read_manifest() -> list[dict]:
-    """Read and validate document records from the manifest."""
+def _read_manifest():
+    """Read and validate the document manifest."""
 
-    if not MANIFEST_PATH.exists():
+    try:
+        raw_content = _read_regular_file(MANIFEST_PATH)
+
+    except FileNotFoundError:
         return []
+
+    except OSError as exc:
+        raise DocumentManifestError(
+            "Unable to safely read document manifest."
+        ) from exc
 
     try:
         documents = json.loads(
-            MANIFEST_PATH.read_text(encoding="utf-8")
+            raw_content.decode("utf-8")
         )
-
-        _validate_manifest_documents(documents)
-        return documents
-
-    except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
-        logger.exception(
-            "Failed to read or validate document manifest."
-        )
-
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise DocumentManifestError(
-            "The document manifest is corrupted or unreadable."
+            "Document manifest contains invalid JSON."
         ) from exc
+
+    return _validate_manifest_documents(documents)
 
 
 @_synchronized_document_operation
-def _write_manifest(documents: list[dict]) -> None:
-    """Validate and atomically update the document manifest."""
+def _write_manifest(documents):
+    """Validate and atomically replace the document manifest."""
 
-    _validate_manifest_documents(documents)
+    documents = _validate_manifest_documents(documents)
 
-    manifest_directory = MANIFEST_PATH.parent
-    manifest_directory.mkdir(parents=True, exist_ok=True)
-
-    serialized_documents = json.dumps(
+    serialized = json.dumps(
         documents,
         indent=2,
         ensure_ascii=False,
+    ).encode("utf-8")
+
+    parent_fd = _open_directory(
+        MANIFEST_PATH.parent,
+        create=True,
     )
 
-    temporary_path = None
+    temporary_name = f".documents-{uuid.uuid4().hex}.tmp"
+    temporary_fd = None
 
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=manifest_directory,
-            prefix=f".{MANIFEST_PATH.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary_file:
+        try:
+            current_stat = os.stat(
+                MANIFEST_PATH.name,
+                dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
 
-            temporary_path = Path(temporary_file.name)
-
-            temporary_file.write(serialized_documents)
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-
-        os.replace(temporary_path, MANIFEST_PATH)
-
-        logger.info("Successfully updated document manifest.")
-
-    finally:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning(
-                    "Failed to remove temporary manifest file: %s",
-                    temporary_path,
-                    exc_info=True,
+            if not stat.S_ISREG(current_stat.st_mode):
+                raise DocumentManifestError(
+                    "Manifest path is not a regular file."
                 )
 
+        except FileNotFoundError:
+            pass
+
+        temporary_fd = os.open(
+            temporary_name,
+            (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | os.O_NOFOLLOW
+                | getattr(os, "O_CLOEXEC", 0)
+            ),
+            0o600,
+            dir_fd=parent_fd,
+        )
+
+        with os.fdopen(temporary_fd, "wb") as file_obj:
+            temporary_fd = None
+            file_obj.write(serialized)
+            file_obj.flush()
+            os.fsync(file_obj.fileno())
+
+        os.rename(
+            temporary_name,
+            MANIFEST_PATH.name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
+
+        os.fsync(parent_fd)
+
+    except Exception:
+        if temporary_fd is not None:
+            os.close(temporary_fd)
+
+        try:
+            os.unlink(
+                temporary_name,
+                dir_fd=parent_fd,
+            )
+        except FileNotFoundError:
+            pass
+
+        raise
+
+    finally:
+        os.close(parent_fd)
+
 
 # --------------------------------------------------
-# DUPLICATE DOCUMENT PROTECTION
+# HASHING AND DUPLICATE DETECTION
 # --------------------------------------------------
 
-def _calculate_content_hash(content: bytes) -> str:
-    """Return the SHA-256 fingerprint of document bytes."""
+def _calculate_content_hash(file_content: bytes) -> str:
+    """Calculate the SHA-256 hash of uploaded content."""
 
-    return hashlib.sha256(content).hexdigest()
+    return hashlib.sha256(file_content).hexdigest()
 
 
 def _is_duplicate_content(
     file_content: bytes,
-    documents: list[dict],
+    documents: list,
     user_id: str,
 ) -> bool:
-    """Check for identical content belonging to the same user only."""
+    """Check for duplicate content belonging to the same user."""
 
-    incoming_hash = _calculate_content_hash(file_content)
+    content_hash = _calculate_content_hash(file_content)
 
     for document in documents:
-        # Never compare against another user's or an unowned legacy document.
         if document.get("user_id") != user_id:
             continue
 
-        existing_hash = document.get("content_hash")
+        existing_hash = document.get("sha256")
 
         if existing_hash:
-            if existing_hash == incoming_hash:
+            if existing_hash == content_hash:
                 return True
             continue
 
-        document_id = document.get("id")
-        filename = document.get("filename")
+        document_id = document["id"]
+        filename = document["filename"]
+        extension = Path(filename).suffix.lower()
 
-        if not document_id or not isinstance(filename, str):
-            continue
-
-        file_type = document.get("file_type")
-
-        if file_type is None:
-            file_type = Path(filename).suffix.lower().lstrip(".")
-
-        if file_type not in {"pdf", "txt"}:
-            continue
-
-        stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
+        existing_path = (
+            Path(UPLOAD_DIR)
+            / f"{document_id}{extension}"
+        )
 
         try:
-            if not stored_path.is_file():
-                continue
+            existing_content = _read_regular_file(existing_path)
 
-            existing_content = stored_path.read_bytes()
-
-            if _calculate_content_hash(existing_content) == incoming_hash:
-                return True
+        except FileNotFoundError:
+            continue
 
         except OSError:
             logger.warning(
-                "Could not inspect legacy document %s "
-                "for duplicate content.",
+                "Unable to read existing document %s during duplicate check.",
                 document_id,
                 exc_info=True,
             )
+            continue
+
+        if _calculate_content_hash(existing_content) == content_hash:
+            return True
 
     return False
 
 
 # --------------------------------------------------
-# DOCUMENT TEXT EXTRACTION
+# TEXT EXTRACTION
 # --------------------------------------------------
 
-def _validate_extracted_text_size(extracted_size: int) -> None:
-    """Reject extracted text exceeding the configured byte limit."""
+def _extract_text_from_txt(file_path: Path) -> tuple[str, int]:
+    """Extract text from a TXT file."""
 
-    if extracted_size > MAX_EXTRACTED_TEXT_SIZE:
-        raise ValueError(
-            "Extracted document text exceeds "
-            "the maximum allowed size."
-        )
-
-
-def _extract_pages(path: Path) -> list[tuple[int | None, str]]:
-    """
-    Extract text from TXT and PDF documents safely.
-
-    TXT documents use None as their page number.
-    PDF pages are numbered starting from 1.
-    """
-
-    suffix = path.suffix.lower()
-
-    if suffix == ".txt":
-        content = path.read_text(encoding="utf-8-sig")
-
-        extracted_size = len(content.encode("utf-8"))
-        _validate_extracted_text_size(extracted_size)
-
-        return [(None, content)]
-
-    if suffix != ".pdf":
-        raise ValueError("Only PDF and TXT files are supported.")
+    content = _read_regular_file(file_path)
 
     try:
-        reader = PdfReader(str(path))
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            "The TXT file must use UTF-8 encoding."
+        ) from exc
 
-        if reader.is_encrypted:
-            raise ValueError(
-                "Encrypted PDF documents are not supported."
-            )
+    if len(text.encode("utf-8")) > MAX_EXTRACTED_TEXT_SIZE:
+        raise ValueError(
+            "Extracted text exceeds the maximum allowed size."
+        )
 
-        page_count = len(reader.pages)
+    if not text.strip():
+        raise ValueError(
+            "The uploaded file contains no readable text."
+        )
 
-        if page_count > MAX_PDF_PAGES:
-            raise ValueError(
-                "PDF exceeds the maximum allowed page count."
-            )
+    return text, 1
 
-        pages = []
-        extracted_size = 0
 
-        for page_number, page in enumerate(reader.pages, start=1):
-            page_text = page.extract_text() or ""
+def _extract_text_from_pdf(file_path: Path) -> tuple[str, int]:
+    """Extract text from a PDF file with page and size limits."""
 
-            extracted_size += len(page_text.encode("utf-8"))
-            _validate_extracted_text_size(extracted_size)
+    try:
+        with _open_regular_file(
+            file_path,
+            os.O_RDONLY,
+        ) as file_obj:
+            reader = PdfReader(file_obj)
 
-            pages.append((page_number, page_text))
+            if reader.is_encrypted:
+                raise ValueError(
+                    "Password-protected PDF files are not supported."
+                )
 
-        return pages
+            page_count = len(reader.pages)
+
+            if page_count < 1:
+                raise ValueError("The PDF contains no pages.")
+
+            if page_count > MAX_PDF_PAGES:
+                raise ValueError(
+                    f"PDF exceeds the maximum of {MAX_PDF_PAGES} pages."
+                )
+
+            extracted_pages = []
+            total_size = 0
+
+            for page in reader.pages:
+                page_text = page.extract_text() or ""
+                total_size += len(page_text.encode("utf-8"))
+
+                if total_size > MAX_EXTRACTED_TEXT_SIZE:
+                    raise ValueError(
+                        "Extracted PDF text exceeds the maximum allowed size."
+                    )
+
+                extracted_pages.append(page_text)
 
     except ValueError:
         raise
 
-    except Exception:
-        logger.exception(
-            "PDF extraction failed for %s",
-            path.name,
+    except Exception as exc:
+        raise ValueError(
+            "Unable to read or extract text from the PDF."
+        ) from exc
+
+    text = "\n".join(extracted_pages)
+
+    if not text.strip():
+        raise ValueError(
+            "The PDF contains no readable text."
         )
 
-        raise ValueError(
-            "The uploaded PDF could not be processed."
-        ) from None
+    return text, page_count
+
+
+def _extract_text(file_path: Path, file_type: str):
+    """Extract text based on the uploaded file type."""
+
+    if file_type == "txt":
+        return _extract_text_from_txt(file_path)
+
+    if file_type == "pdf":
+        return _extract_text_from_pdf(file_path)
+
+    raise ValueError("Unsupported file type.")
 
 
 # --------------------------------------------------
@@ -430,61 +809,25 @@ def _extract_pages(path: Path) -> list[tuple[int | None, str]]:
 
 @_synchronized_document_operation
 def ingest_file(
-    filename: str,
+    filename,
     file_type: str | bytes,
     file_content: bytes | None = None,
     *,
     user_id: str,
 ) -> dict:
-    """
-    Save, process and index an uploaded document.
-
-    Supports both call styles:
-
-        ingest_file(filename, file_content, user_id=...)
-        ingest_file(filename, file_type, file_content, user_id=...)
-    """
+    """Store and index a document for an authenticated user."""
 
     user_id = _validate_user_id(user_id)
 
-    if not isinstance(filename, str) or not filename.strip():
-        raise ValueError("Filename cannot be empty.")
-
-    reserved_name = filename.split(".", 1)[0].rstrip(" .").upper()
-
-    if (
-        filename.endswith((" ", "."))
-        or filename in {".", ".."}
-        or "/" in filename
-        or "\\" in filename
-        or any(character in '<>:"/\\|?*' for character in filename)
-        or any(ord(character) < 32 for character in filename)
-        or Path(filename).name != filename
-        or reserved_name in WINDOWS_RESERVED_NAMES
-    ):
-        raise ValueError("Invalid filename.")
-
-    safe_name = filename
-
     if isinstance(file_type, bytes) and file_content is None:
         file_content = file_type
-        file_type = Path(safe_name).suffix.lower().lstrip(".")
+        file_type = Path(filename).suffix.lower().lstrip(".")
 
     if not isinstance(file_type, str):
-        raise ValueError("File type must be a string.")
+        raise ValueError("Invalid file type.")
 
-    file_type = file_type.lower().lstrip(".")
-
-    if file_type not in {"pdf", "txt"}:
-        raise ValueError("Only PDF and TXT files are supported.")
-
-    suffix = Path(safe_name).suffix.lower()
-
-    if suffix not in ALLOWED_EXTENSIONS:
-        raise ValueError("Only PDF and TXT files are supported.")
-
-    if suffix != f".{file_type}":
-        raise ValueError("Filename extension does not match file type.")
+    filename = _validate_filename(filename)
+    file_type = _validate_file_type(filename, file_type)
 
     if not isinstance(file_content, bytes):
         raise ValueError("File content must be bytes.")
@@ -503,97 +846,104 @@ def ingest_file(
         user_id,
     ):
         raise DuplicateDocumentError(
-            "This document has already been uploaded."
+            "You have already uploaded a document with identical content."
         )
 
-    content_hash = _calculate_content_hash(file_content)
+    document_id = uuid.uuid4().hex
+    extension = Path(filename).suffix.lower()
 
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    stored_filename = f"{document_id}{extension}"
+    stored_path = Path(UPLOAD_DIR) / stored_filename
 
-    document_id = str(uuid.uuid4())
-    stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
-
+    file_created = False
+    vector_update_attempted = False
     manifest_update_attempted = False
 
     try:
-        stored_path.write_bytes(file_content)
+        _ensure_directory(Path(STORAGE_DIR))
+        _ensure_directory(Path(UPLOAD_DIR))
 
-        pages = _extract_pages(stored_path)
+        _create_regular_file(
+            stored_path,
+            file_content,
+        )
+        file_created = True
 
-        if not pages or not any(
-            page_text.strip() for _, page_text in pages
-        ):
+        extracted_text, page_count = _extract_text(
+            stored_path,
+            file_type,
+        )
+
+        chunks = split_text(
+            extracted_text,
+            chunk_size=CHUNK_SIZE,
+            overlap=CHUNK_OVERLAP,
+        )
+
+        if not chunks:
             raise ValueError(
-                "No readable text found in the uploaded document."
+                "The uploaded document produced no searchable text chunks."
             )
 
-        texts = []
+        chunk_ids = [
+            f"{document_id}_{index}"
+            for index in range(len(chunks))
+        ]
+
         metadatas = []
-        ids = []
 
-        for page_number, page_text in pages:
-            if not page_text.strip():
-                continue
+        for index, chunk in enumerate(chunks):
+            metadata = {
+                "document_id": document_id,
+                "filename": filename,
+                "chunk_index": index,
+                "user_id": user_id,
+            }
 
-            page_chunks = split_text(
-                page_text,
-                CHUNK_SIZE,
-                CHUNK_OVERLAP,
-            )
+            if file_type == "pdf":
+                metadata["page"] = min(
+                    index + 1,
+                    page_count,
+                )
 
-            for chunk in page_chunks:
-                chunk_index = len(texts)
+            metadatas.append(metadata)
 
-                texts.append(chunk)
-                ids.append(f"{document_id}_{chunk_index}")
+        vector_update_attempted = True
 
-                metadata = {
-                    "document_id": document_id,
-                    "filename": safe_name,
-                    "chunk_index": chunk_index,
-                    "user_id": user_id,
-                }
-
-                if page_number is not None:
-                    metadata["page"] = page_number
-
-                metadatas.append(metadata)
-
-        if not texts:
-            raise ValueError(
-                "No readable text found in the uploaded document."
-            )
-
-        # Ownership is attached to every new Chroma chunk.
         add_chunks(
-            texts,
+            chunks,
             metadatas,
-            ids,
+            chunk_ids,
             user_id=user_id,
         )
 
-        document = {
+        document_record = {
             "id": document_id,
-            "filename": safe_name,
+            "filename": filename,
             "file_type": file_type,
-            "pages": len(pages),
-            "chunks": len(texts),
-            "content_hash": content_hash,
+            "pages": page_count,
+            "chunks": len(chunks),
+            "sha256": _calculate_content_hash(file_content),
             "user_id": user_id,
         }
 
-        updated_documents = [
-            *original_documents,
-            document,
-        ]
-
         manifest_update_attempted = True
-        _write_manifest(updated_documents)
+
+        _write_manifest(
+            original_documents + [document_record]
+        )
+
+        logger.info(
+            "Document %s uploaded successfully for user %s.",
+            document_id,
+            user_id,
+        )
+
+        return document_record
 
     except Exception:
         logger.exception(
-            "Document ingestion failed for %s",
+            "Document ingestion failed for document %s.",
             document_id,
         )
 
@@ -602,42 +952,35 @@ def ingest_file(
                 _write_manifest(original_documents)
             except Exception:
                 logger.exception(
-                    "Failed to restore manifest after ingestion "
-                    "failure for document %s",
+                    "Failed to restore document manifest after ingestion failure."
+                )
+
+        if vector_update_attempted:
+            try:
+                delete_document_chunks(
+                    document_id,
+                    user_id=user_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to clean up vector chunks for document %s.",
                     document_id,
                 )
 
-        try:
-            from app.rag.vector_store import delete_document_chunks
+        if file_created:
+            try:
+                _unlink_regular_file(stored_path)
 
-            delete_document_chunks(
-                document_id,
-                user_id=user_id,
-            )
+            except FileNotFoundError:
+                pass
 
-        except Exception:
-            logger.exception(
-                "Failed to clean up vector chunks for document %s",
-                document_id,
-            )
-
-        try:
-            stored_path.unlink(missing_ok=True)
-        except Exception:
-            logger.exception(
-                "Failed to remove uploaded file for document %s",
-                document_id,
-            )
+            except Exception:
+                logger.exception(
+                    "Failed to clean up uploaded file %s.",
+                    stored_filename,
+                )
 
         raise
-
-    logger.info(
-        "Successfully ingested document %s for user %s",
-        document_id,
-        user_id,
-    )
-
-    return document
 
 
 # --------------------------------------------------
@@ -645,11 +988,10 @@ def ingest_file(
 # --------------------------------------------------
 
 @_synchronized_document_operation
-def list_documents(*, user_id: str) -> list[dict]:
-    """Return only documents owned by the authenticated user."""
+def list_documents(*, user_id: str) -> list:
+    """Return only documents belonging to the authenticated user."""
 
     user_id = _validate_user_id(user_id)
-
     documents = _read_manifest()
 
     return [
@@ -660,7 +1002,7 @@ def list_documents(*, user_id: str) -> list[dict]:
 
 
 # --------------------------------------------------
-# DELETE DOCUMENTS WITH RECOVERY
+# REMOVE DOCUMENT
 # --------------------------------------------------
 
 @_synchronized_document_operation
@@ -669,124 +1011,118 @@ def remove_document(
     *,
     user_id: str,
 ) -> bool:
-    """
-    Remove only a document belonging to the authenticated user.
-
-    Returns False for missing documents and documents belonging
-    to another user, preventing document-existence disclosure.
-    """
+    """Remove a document belonging to the authenticated user."""
 
     user_id = _validate_user_id(user_id)
+    document_id = _validate_document_id(document_id)
 
-    documents = _read_manifest()
+    original_documents = _read_manifest()
 
-    target = next(
+    target_document = next(
         (
-            doc for doc in documents
-            if doc["id"] == document_id
-            and doc.get("user_id") == user_id
+            document
+            for document in original_documents
+            if (
+                document.get("id") == document_id
+                and document.get("user_id") == user_id
+            )
         ),
         None,
     )
 
-    if target is None:
+    if target_document is None:
         return False
 
-    from app.rag.vector_store import (
-        delete_document_chunks,
-        get_document_chunks,
-        restore_document_chunks,
+    filename = target_document["filename"]
+    extension = Path(filename).suffix.lower()
+
+    stored_path = (
+        Path(UPLOAD_DIR)
+        / f"{document_id}{extension}"
     )
 
-    file_type = target.get("file_type")
+    original_file_content = None
+    original_chunks = None
 
-    if file_type is None:
-        file_type = Path(
-            target["filename"]
-        ).suffix.lower().lstrip(".")
-
-    if file_type not in {"pdf", "txt"}:
-        raise DocumentManifestError(
-            f"Document {document_id} has an unsupported file type."
-        )
-
-    stored_path = UPLOAD_DIR / f"{document_id}.{file_type}"
-
-    original_file = (
-        stored_path.read_bytes()
-        if stored_path.exists()
-        else None
-    )
-
-    # Retrieve only this user's chunks for rollback.
-    original_chunks = get_document_chunks(
-        document_id,
-        user_id=user_id,
-    )
+    manifest_updated = False
+    file_removed = False
 
     updated_documents = [
-        doc for doc in documents
-        if not (
-            doc["id"] == document_id
-            and doc.get("user_id") == user_id
-        )
+        document
+        for document in original_documents
+        if document.get("id") != document_id
     ]
 
-    _write_manifest(updated_documents)
-
     try:
-        stored_path.unlink(missing_ok=True)
+        try:
+            original_file_content = _read_regular_file(
+                stored_path
+            )
+
+        except FileNotFoundError:
+            original_file_content = None
+
+        original_chunks = get_document_chunks(
+            document_id,
+            user_id=user_id,
+        )
+
+        _write_manifest(updated_documents)
+        manifest_updated = True
+
+        if original_file_content is not None:
+            _unlink_regular_file(stored_path)
+            file_removed = True
 
         delete_document_chunks(
             document_id,
             user_id=user_id,
         )
 
+        logger.info(
+            "Document %s removed successfully for user %s.",
+            document_id,
+            user_id,
+        )
+
+        return True
+
     except Exception:
         logger.exception(
-            "Document deletion failed for %s. "
-            "Attempting recovery.",
+            "Document deletion failed for document %s.",
             document_id,
         )
 
-        try:
-            if (
-                original_file is not None
-                and not stored_path.exists()
-            ):
-                stored_path.write_bytes(original_file)
+        if file_removed and original_file_content is not None:
+            try:
+                _create_regular_file(
+                    stored_path,
+                    original_file_content,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to restore document file %s.",
+                    document_id,
+                )
 
-        except Exception:
-            logger.exception(
-                "Failed to restore uploaded file for %s",
-                document_id,
-            )
+        if manifest_updated:
+            try:
+                _write_manifest(original_documents)
+            except Exception:
+                logger.exception(
+                    "Failed to restore document manifest."
+                )
 
-        try:
-            _write_manifest(documents)
-        except Exception:
-            logger.exception(
-                "Failed to restore manifest for %s",
-                document_id,
-            )
-
-        try:
-            restore_document_chunks(
-                original_chunks,
-                user_id=user_id,
-            )
-        except Exception:
-            logger.exception(
-                "Failed to restore vector chunks for %s",
-                document_id,
-            )
+        if original_chunks is not None and manifest_updated:
+            try:
+                restore_document_chunks(
+                    original_chunks,
+                    user_id=user_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to restore vector chunks for document %s.",
+                    document_id,
+                )
 
         raise
-
-    logger.info(
-        "Successfully removed document %s for user %s",
-        document_id,
-        user_id,
-    )
-
-    return True
