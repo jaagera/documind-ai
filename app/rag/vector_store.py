@@ -25,6 +25,9 @@ from app.core.config import (
 RRF_K = 60
 CANDIDATE_MULTIPLIER = 3
 
+MAX_SEARCH_RESULTS = 100
+MAX_COLLECTION_PAGE_SIZE = 500
+
 
 # --------------------------------------------------
 # INITIALIZE VECTOR DATABASE
@@ -81,6 +84,20 @@ class GeminiEmbedder:
         if not texts:
             return []
 
+        if not isinstance(texts, list):
+            raise ValueError(
+                "Texts must be provided as a list."
+            )
+
+        if (
+            not isinstance(EMBEDDING_BATCH_SIZE, int)
+            or isinstance(EMBEDDING_BATCH_SIZE, bool)
+            or EMBEDDING_BATCH_SIZE < 1
+        ):
+            raise RuntimeError(
+                "Embedding batch size configuration is invalid."
+            )
+
         client = _get_gemini_client()
         all_embeddings = []
 
@@ -113,6 +130,7 @@ class GeminiEmbedder:
                 )
 
             for embedding in embeddings:
+
                 values = getattr(
                     embedding,
                     "values",
@@ -133,7 +151,28 @@ class GeminiEmbedder:
                         "with an unexpected dimension."
                     )
 
-                all_embeddings.append(list(values))
+                try:
+                    values = [
+                        float(value)
+                        for value in values
+                    ]
+                except (TypeError, ValueError):
+                    raise RuntimeError(
+                        "Gemini returned an invalid embedding."
+                    ) from None
+
+                if not all(
+                    math.isfinite(value)
+                    for value in values
+                ):
+                    raise RuntimeError(
+                        "Gemini returned non-finite embedding values."
+                    )
+
+                # Preserve Gemini's original embedding values.
+                # ChromaDB uses cosine distance for similarity search.
+
+                all_embeddings.append(values)
 
         return all_embeddings
 
@@ -159,6 +198,7 @@ def _embed_texts(
     texts: list[str],
     task_type: str,
 ) -> list[list[float]]:
+    """Generate and validate embeddings."""
 
     if not isinstance(texts, list):
         raise ValueError(
@@ -167,6 +207,14 @@ def _embed_texts(
 
     if not texts:
         return []
+
+    if any(
+        not isinstance(text, str) or not text.strip()
+        for text in texts
+    ):
+        raise ValueError(
+            "Every text must be a non-empty string."
+        )
 
     is_gemini = isinstance(
         _embedder,
@@ -274,6 +322,11 @@ def validate_search(
             "top_k must be a positive integer."
         )
 
+    if top_k > MAX_SEARCH_RESULTS:
+        raise ValueError(
+            f"top_k cannot exceed {MAX_SEARCH_RESULTS}."
+        )
+
 
 def _validate_user_id(user_id) -> str:
     """Validate and normalize authenticated user UUIDs."""
@@ -362,7 +415,6 @@ def _sort_value(value):
 # --------------------------------------------------
 
 def tokenize(text: str) -> list[str]:
-
     if not isinstance(text, str):
         return []
 
@@ -445,10 +497,10 @@ def add_chunks(
                 existing_user_id = _validate_user_id(
                     secured_metadata["user_id"]
                 )
-            except ValueError as exc:
+            except ValueError:
                 raise ValueError(
                     "Chunk ownership metadata is invalid."
-                ) from exc
+                ) from None
 
             if existing_user_id != normalized_user_id:
                 raise ValueError(
@@ -609,7 +661,7 @@ def restore_document_chunks(
     *,
     user_id,
 ) -> None:
-    """Restore chunks with strict ownership validation."""
+    """Restore chunks with strict ownership and embedding validation."""
 
     normalized_user_id = _validate_user_id(user_id)
 
@@ -627,6 +679,7 @@ def restore_document_chunks(
     embeddings = []
 
     expected_document_id = None
+    expected_embedding_dimension = None
 
     for chunk in chunks:
 
@@ -680,9 +733,12 @@ def restore_document_chunks(
                 "Chunk ID must be a non-empty string."
             )
 
-        if not isinstance(document, str):
+        if (
+            not isinstance(document, str)
+            or not document.strip()
+        ):
             raise ValueError(
-                "Chunk text must be a string."
+                "Chunk text must be a non-empty string."
             )
 
         embedding = _as_list(embedding)
@@ -713,6 +769,14 @@ def restore_document_chunks(
                 "Chunk embedding contains non-finite values."
             )
 
+        if expected_embedding_dimension is None:
+            expected_embedding_dimension = len(embedding)
+
+        elif len(embedding) != expected_embedding_dimension:
+            raise ValueError(
+                "Restored embedding dimensions are inconsistent."
+            )
+
         secured_metadata = dict(metadata)
         secured_metadata["user_id"] = normalized_user_id
 
@@ -726,7 +790,7 @@ def restore_document_chunks(
             "Restored chunk IDs must be unique."
         )
 
-    _collection.add(
+    _collection.upsert(
         ids=ids,
         documents=documents,
         metadatas=metadatas,
@@ -824,6 +888,7 @@ def search_chunks(
         )
 
         if distance is not None:
+
             try:
                 distance = float(distance)
             except (TypeError, ValueError):
@@ -954,6 +1019,7 @@ def reciprocal_rank_fusion(
     rankings: list[list[dict]],
     k: int = RRF_K,
 ) -> list[dict]:
+    """Combine multiple ranked retrieval results."""
 
     if (
         not isinstance(k, int)
@@ -1015,7 +1081,24 @@ def reciprocal_rank_fusion(
                     "Retrieved chunk ID is invalid."
                 )
 
+            distance = match.get("distance")
+
+            if distance is not None:
+
+                try:
+                    distance = float(distance)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        "Retrieved distance is invalid."
+                    ) from None
+
+                if not math.isfinite(distance):
+                    raise ValueError(
+                        "Retrieved distance is invalid."
+                    )
+
             if chunk_id is None:
+
                 metadata_key = repr(
                     sorted(
                         metadata.items(),
@@ -1028,6 +1111,7 @@ def reciprocal_rank_fusion(
                     text,
                     metadata_key,
                 )
+
             else:
                 key = ("id", chunk_id)
 
@@ -1052,11 +1136,9 @@ def reciprocal_rank_fusion(
 
             if (
                 method == "dense"
-                and match.get("distance") is not None
+                and distance is not None
             ):
-                item["distance"] = float(
-                    match["distance"]
-                )
+                item["distance"] = distance
 
     return sorted(
         fused.values(),
@@ -1081,8 +1163,9 @@ def search_hybrid_chunks(
 
     normalized_user_id = _validate_user_id(user_id)
 
-    candidate_limit = (
-        top_k * CANDIDATE_MULTIPLIER
+    candidate_limit = min(
+        top_k * CANDIDATE_MULTIPLIER,
+        MAX_SEARCH_RESULTS,
     )
 
     dense_matches = search_chunks(
@@ -1112,13 +1195,18 @@ def search_hybrid_chunks(
 # --------------------------------------------------
 
 def count_chunks() -> int:
-    """Return the total number of stored vector chunks."""
+    """
+    Return the total number of stored vector chunks.
+
+    Internal administrative/storage-reconciliation use only.
+    This count is global, not user-scoped.
+    """
 
     return _collection.count()
 
 
 def get_collection_count() -> int:
-    """Return the collection count."""
+    """Return the global collection count."""
 
     return count_chunks()
 
@@ -1127,7 +1215,12 @@ def get_collection_page(
     limit: int = 500,
     offset: int = 0,
 ) -> dict:
-    """Retrieve one page of vector records without embeddings."""
+    """
+    Retrieve one page of vector records without embeddings.
+
+    Internal storage-reconciliation use only.
+    Results are global and must not be exposed as user data.
+    """
 
     if (
         not isinstance(limit, int)
@@ -1136,6 +1229,11 @@ def get_collection_page(
     ):
         raise ValueError(
             "limit must be a positive integer."
+        )
+
+    if limit > MAX_COLLECTION_PAGE_SIZE:
+        raise ValueError(
+            f"limit cannot exceed {MAX_COLLECTION_PAGE_SIZE}."
         )
 
     if (

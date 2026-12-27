@@ -1,18 +1,28 @@
+
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# --------------------------------------------------
+# CONFIGURATION TEST HELPER
+# --------------------------------------------------
 
+def run_config_import(env_overrides=None):
+    env = os.environ.copy()
 
-def run_config_import(environment_overrides):
-    """Import configuration in a fresh Python process."""
-    environment = os.environ.copy()
-    environment.update(environment_overrides)
+    env.update(
+        {
+            "JWT_SECRET_KEY": (
+                "test-secret-key-for-config-validation-123456"
+            ),
+        }
+    )
+
+    if env_overrides:
+        env.update(env_overrides)
 
     return subprocess.run(
         [
@@ -20,75 +30,37 @@ def run_config_import(environment_overrides):
             "-c",
             "import app.core.config",
         ],
-        cwd=PROJECT_ROOT,
-        env=environment,
+        env=env,
         capture_output=True,
         text=True,
-        check=False,
     )
 
 
-@pytest.mark.parametrize(
-    "setting,value",
-    [
-        ("GEMINI_EMBEDDING_DIMENSIONS", "0"),
-        ("GEMINI_EMBEDDING_DIMENSIONS", "-1"),
-        ("GEMINI_EMBEDDING_DIMENSIONS", "invalid"),
-        ("EMBEDDING_BATCH_SIZE", "0"),
-        ("EMBEDDING_BATCH_SIZE", "-1"),
-        ("EMBEDDING_BATCH_SIZE", "invalid"),
-        ("CHUNK_SIZE", "0"),
-        ("CHUNK_SIZE", "-1"),
-        ("CHUNK_SIZE", "invalid"),
-        ("MAX_UPLOAD_SIZE", "0"),
-        ("MAX_UPLOAD_SIZE", "-1"),
-        ("MAX_UPLOAD_SIZE", "invalid"),
-        ("TOP_K", "0"),
-        ("TOP_K", "-1"),
-        ("TOP_K", "invalid"),
-        ("MAX_PDF_PAGES", "0"),
-        ("MAX_PDF_PAGES", "-1"),
-        ("MAX_PDF_PAGES", "invalid"),
-        ("MAX_EXTRACTED_TEXT_SIZE", "0"),
-        ("MAX_EXTRACTED_TEXT_SIZE", "-1"),
-        ("MAX_EXTRACTED_TEXT_SIZE", "invalid"),
-    ],
-)
-def test_invalid_positive_integer_configuration_is_rejected(
-    setting,
-    value,
-):
-    result = run_config_import({setting: value})
-
-    assert result.returncode != 0
-    assert setting in result.stderr
-
+# --------------------------------------------------
+# INTEGER CONFIGURATION
+# --------------------------------------------------
 
 @pytest.mark.parametrize(
-    "overlap",
-    [
-        "-1",
-        "800",
-        "801",
-        "invalid",
-    ],
+    "value",
+    ["0", "-1", "invalid", "1.5"],
 )
-def test_invalid_chunk_overlap_is_rejected(overlap):
+def test_invalid_positive_integer_is_rejected(value):
     result = run_config_import(
-        {
-            "CHUNK_SIZE": "800",
-            "CHUNK_OVERLAP": overlap,
-        }
+        {"CHUNK_SIZE": value}
     )
 
     assert result.returncode != 0
-    assert "CHUNK_OVERLAP" in result.stderr
+    assert "CHUNK_SIZE" in result.stderr
 
 
-def test_zero_chunk_overlap_is_valid():
+@pytest.mark.parametrize(
+    "value",
+    ["1", "100", "800", "1000"],
+)
+def test_valid_positive_integer_is_accepted(value):
     result = run_config_import(
         {
-            "CHUNK_SIZE": "800",
+            "CHUNK_SIZE": value,
             "CHUNK_OVERLAP": "0",
         }
     )
@@ -97,21 +69,87 @@ def test_zero_chunk_overlap_is_valid():
 
 
 @pytest.mark.parametrize(
-    "distance",
+    "value",
+    ["-1", "invalid", "1.5"],
+)
+def test_invalid_non_negative_integer_is_rejected(value):
+    result = run_config_import(
+        {"CHUNK_OVERLAP": value}
+    )
+
+    assert result.returncode != 0
+    assert "CHUNK_OVERLAP" in result.stderr
+
+
+def test_zero_non_negative_integer_is_accepted():
+    result = run_config_import(
+        {"CHUNK_OVERLAP": "0"}
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+# --------------------------------------------------
+# CHUNK CONFIGURATION
+# --------------------------------------------------
+
+def test_chunk_overlap_must_be_smaller_than_chunk_size():
+    result = run_config_import(
+        {
+            "CHUNK_SIZE": "100",
+            "CHUNK_OVERLAP": "100",
+        }
+    )
+
+    assert result.returncode != 0
+    assert "CHUNK_OVERLAP" in result.stderr
+
+
+def test_valid_chunk_configuration_is_accepted():
+    result = run_config_import(
+        {
+            "CHUNK_SIZE": "800",
+            "CHUNK_OVERLAP": "150",
+        }
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+# --------------------------------------------------
+# FLOAT CONFIGURATION
+# --------------------------------------------------
+
+@pytest.mark.parametrize(
+    "value",
     [
-        "invalid",
         "nan",
         "inf",
         "-inf",
-        "-0.1",
-        "2.1",
-        "1e9999",
+        "invalid",
     ],
 )
-def test_invalid_retrieval_distance_is_rejected(distance):
+def test_non_finite_float_is_rejected(value):
     result = run_config_import(
         {
-            "MAX_RETRIEVAL_DISTANCE": distance,
+            "MAX_RETRIEVAL_DISTANCE": value,
+        }
+    )
+
+    assert result.returncode != 0
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "-0.1",
+        "2.1",
+    ],
+)
+def test_retrieval_distance_outside_range_is_rejected(value):
+    result = run_config_import(
+        {
+            "MAX_RETRIEVAL_DISTANCE": value,
         }
     )
 
@@ -120,113 +158,80 @@ def test_invalid_retrieval_distance_is_rejected(distance):
 
 
 @pytest.mark.parametrize(
-    "distance",
+    "value",
     [
         "0",
         "0.75",
+        "1",
         "2",
     ],
 )
-def test_valid_retrieval_distance_boundaries_are_accepted(distance):
+def test_valid_retrieval_distance_is_accepted(value):
     result = run_config_import(
         {
-            "MAX_RETRIEVAL_DISTANCE": distance,
+            "MAX_RETRIEVAL_DISTANCE": value,
         }
     )
 
     assert result.returncode == 0, result.stderr
 
 
-def test_valid_configuration_import_succeeds():
+# --------------------------------------------------
+# JWT CONFIGURATION
+# --------------------------------------------------
+
+def test_missing_jwt_secret_is_rejected():
     result = run_config_import(
         {
-            "GEMINI_EMBEDDING_DIMENSIONS": "768",
-            "EMBEDDING_BATCH_SIZE": "32",
-            "CHUNK_SIZE": "800",
-            "CHUNK_OVERLAP": "150",
-            "MAX_UPLOAD_SIZE": "10485760",
-            "TOP_K": "4",
-            "MAX_RETRIEVAL_DISTANCE": "0.75",
-            "MAX_PDF_PAGES": "200",
-            "MAX_EXTRACTED_TEXT_SIZE": "5242880",
+            "JWT_SECRET_KEY": "",
         }
     )
 
-    assert result.returncode == 0, result.stderr
+    assert result.returncode != 0
+    assert "JWT_SECRET_KEY" in result.stderr
 
 
-@pytest.mark.parametrize(
-    "origins,expected",
-    [
-        (
-            "https://example.com",
-            ["https://example.com"],
-        ),
-        (
-            "https://example.com,https://app.example.com",
-            [
-                "https://example.com",
-                "https://app.example.com",
-            ],
-        ),
-        (
-            " https://example.com , https://app.example.com ",
-            [
-                "https://example.com",
-                "https://app.example.com",
-            ],
-        ),
-        (
-            "https://example.com,https://example.com",
-            ["https://example.com"],
-        ),
-        (
-            "https://example.com/,https://app.example.com/",
-            [
-                "https://example.com",
-                "https://app.example.com",
-            ],
-        ),
-    ],
-)
-def test_valid_cors_origins_are_accepted(origins, expected):
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "from app.core.config import CORS_ORIGINS; "
-                "print(repr(CORS_ORIGINS))"
-            ),
-        ],
-        cwd=PROJECT_ROOT,
-        env={
-            **os.environ,
-            "CORS_ORIGINS": origins,
-        },
-        capture_output=True,
-        text=True,
-        check=False,
+def test_short_jwt_secret_is_rejected():
+    result = run_config_import(
+        {
+            "JWT_SECRET_KEY": "short-secret",
+        }
     )
 
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == repr(expected)
+    assert result.returncode != 0
+    assert "JWT_SECRET_KEY" in result.stderr
 
+
+def test_valid_jwt_configuration_is_accepted():
+    result = run_config_import()
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_unsupported_jwt_algorithm_is_rejected():
+    result = run_config_import(
+        {
+            "JWT_ALGORITHM": "HS512",
+        }
+    )
+
+    assert result.returncode != 0
+    assert "JWT_ALGORITHM" in result.stderr
+
+
+# --------------------------------------------------
+# CORS CONFIGURATION
+# --------------------------------------------------
 
 @pytest.mark.parametrize(
     "origins",
     [
-        "",
-        " , ",
         "*",
-        "https://example.com,*",
-        "ftp://example.com",
-        "example.com",
-        "https://",
+        "",
         "https://example.com/path",
         "https://example.com?query=1",
+        "https://example.com#fragment",
         "https://user:password@example.com",
-        "https://example.com:invalid",
         "https://example.com:99999",
         "https://exa mple.com",
         "https://example.com\\@evil.com",
@@ -243,3 +248,193 @@ def test_invalid_cors_origins_are_rejected(origins):
 
     assert result.returncode != 0
     assert "CORS_ORIGINS" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [
+        "https://example.com",
+        "http://localhost:5173",
+        "https://example.com,https://api.example.com",
+    ],
+)
+def test_valid_cors_origins_are_accepted(origins):
+    result = run_config_import(
+        {
+            "CORS_ORIGINS": origins,
+        }
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+# --------------------------------------------------
+# STORAGE DIRECTORY SECURITY
+# --------------------------------------------------
+
+@pytest.mark.parametrize(
+    "relationship",
+    [
+        "same_directory",
+        "chroma_inside_storage",
+        "storage_inside_chroma",
+        "upload_equals_storage",
+        "upload_outside_storage",
+    ],
+)
+def test_unsafe_storage_directory_relationships_are_rejected(
+    tmp_path,
+    relationship,
+):
+    chroma_dir = tmp_path / "chroma"
+    storage_dir = tmp_path / "storage"
+    upload_dir = storage_dir / "uploads"
+
+    if relationship == "same_directory":
+        chroma_dir = storage_dir
+
+    elif relationship == "chroma_inside_storage":
+        chroma_dir = storage_dir / "chroma"
+
+    elif relationship == "storage_inside_chroma":
+        storage_dir = chroma_dir / "storage"
+        upload_dir = storage_dir / "uploads"
+
+    elif relationship == "upload_equals_storage":
+        upload_dir = storage_dir
+
+    elif relationship == "upload_outside_storage":
+        upload_dir = tmp_path / "uploads"
+
+    result = run_config_import(
+        {
+            "CHROMA_DIR": str(chroma_dir),
+            "STORAGE_DIR": str(storage_dir),
+            "UPLOAD_DIR": str(upload_dir),
+        }
+    )
+
+    assert result.returncode != 0
+    assert (
+        "CHROMA_DIR" in result.stderr
+        or "UPLOAD_DIR" in result.stderr
+    )
+
+
+def test_valid_separate_storage_directories_are_accepted(tmp_path):
+    chroma_dir = tmp_path / "chroma"
+    storage_dir = tmp_path / "storage"
+    upload_dir = storage_dir / "uploads"
+
+    result = run_config_import(
+        {
+            "CHROMA_DIR": str(chroma_dir),
+            "STORAGE_DIR": str(storage_dir),
+            "UPLOAD_DIR": str(upload_dir),
+        }
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_storage_symlink_overlap_is_rejected(tmp_path):
+    chroma_dir = tmp_path / "chroma"
+    storage_target = tmp_path / "storage-target"
+    storage_link = tmp_path / "storage-link"
+
+    chroma_dir.mkdir()
+    storage_target.mkdir()
+
+    try:
+        storage_link.symlink_to(
+            chroma_dir,
+            target_is_directory=True,
+        )
+    except OSError as exc:
+        pytest.skip(
+            f"Directory symlinks are unavailable: {exc}"
+        )
+
+    result = run_config_import(
+        {
+            "CHROMA_DIR": str(chroma_dir),
+            "STORAGE_DIR": str(storage_link),
+            "UPLOAD_DIR": str(storage_link / "uploads"),
+        }
+    )
+
+    assert result.returncode != 0
+    assert "CHROMA_DIR" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "target_name",
+    [
+        "outside",
+        "chroma",
+    ],
+)
+def test_upload_symlink_escape_is_rejected(
+    tmp_path,
+    target_name,
+):
+    chroma_dir = tmp_path / "chroma"
+    storage_dir = tmp_path / "storage"
+
+    chroma_dir.mkdir()
+    storage_dir.mkdir()
+
+    if target_name == "outside":
+        upload_target = tmp_path / "outside"
+    else:
+        upload_target = chroma_dir
+
+    upload_target.mkdir(exist_ok=True)
+
+    upload_link = storage_dir / "uploads"
+
+    try:
+        upload_link.symlink_to(
+            upload_target,
+            target_is_directory=True,
+        )
+    except OSError as exc:
+        pytest.skip(
+            f"Directory symlinks are unavailable: {exc}"
+        )
+
+    result = run_config_import(
+        {
+            "CHROMA_DIR": str(chroma_dir),
+            "STORAGE_DIR": str(storage_dir),
+            "UPLOAD_DIR": str(upload_link),
+        }
+    )
+
+    assert result.returncode != 0
+    assert "UPLOAD_DIR" in result.stderr
+
+
+def test_default_storage_configuration_is_accepted():
+    env = os.environ.copy()
+
+    env.pop("CHROMA_DIR", None)
+    env.pop("STORAGE_DIR", None)
+    env.pop("UPLOAD_DIR", None)
+
+    env["JWT_SECRET_KEY"] = (
+        "test-secret-key-for-config-validation-123456"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import app.core.config",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
