@@ -1,16 +1,16 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import jwt
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from fastapi.security import OAuth2PasswordRequestForm
 
 from app.api.routes import auth as auth_routes
 from app.core import security
+from app.core.rate_limiter import auth_rate_limiter
 from app.db.models import User
 from app.db.session import get_db
 from app.main import app
@@ -101,10 +101,14 @@ def client(monkeypatch, fake_db):
 
     app.dependency_overrides[get_db] = lambda: fake_db
 
+    # Prevent rate-limit state leaking between tests.
+    auth_rate_limiter.clear()
+
     try:
         with TestClient(app) as test_client:
             yield test_client
     finally:
+        auth_rate_limiter.clear()
         app.dependency_overrides.pop(get_db, None)
 
 
@@ -313,6 +317,43 @@ def test_login_rejects_unknown_email(
     assert response.headers["www-authenticate"] == "Bearer"
 
 
+def test_login_verifies_dummy_hash_for_unknown_email(
+    client,
+    fake_db,
+    monkeypatch,
+):
+    fake_db.user = None
+
+    verification_calls = []
+
+    def fake_verify_password(plain, hashed):
+        verification_calls.append((plain, hashed))
+        return False
+
+    monkeypatch.setattr(
+        auth_routes,
+        "verify_password",
+        fake_verify_password,
+    )
+
+    response = client.post(
+        "/api/v1/auth/login",
+        data={
+            "username": "unknown@example.com",
+            "password": TEST_PASSWORD,
+        },
+    )
+
+    assert response.status_code == 401
+    assert len(verification_calls) == 1
+
+    supplied_password, supplied_hash = verification_calls[0]
+
+    assert supplied_password == TEST_PASSWORD
+    assert supplied_hash == auth_routes._DUMMY_PASSWORD_HASH
+    assert supplied_hash
+
+
 def test_login_rejects_wrong_password(
     client,
     fake_db,
@@ -364,10 +405,11 @@ def test_login_rejects_inactive_account(
         },
     )
 
-    assert response.status_code == 403
+    assert response.status_code == 401
     assert response.json()["detail"] == (
-        "This account is inactive."
+        "Incorrect email or password."
     )
+    assert response.headers["www-authenticate"] == "Bearer"
 
 
 # --------------------------------------------------
@@ -695,3 +737,104 @@ def test_expired_token_is_rejected_by_protected_api(
         "Invalid or expired authentication token."
     )
     assert response.headers["www-authenticate"] == "Bearer"
+
+
+# --------------------------------------------------
+# AUTHENTICATION RATE-LIMIT TESTS
+# --------------------------------------------------
+
+def test_login_rate_limit_blocks_sixth_attempt(client):
+    for _ in range(5):
+        response = client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "unknown@example.com",
+                "password": TEST_PASSWORD,
+            },
+        )
+
+        assert response.status_code == 401
+
+    response = client.post(
+        "/api/v1/auth/login",
+        data={
+            "username": "unknown@example.com",
+            "password": TEST_PASSWORD,
+        },
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == (
+        "Too many requests. Please try again later."
+    )
+    assert int(response.headers["retry-after"]) > 0
+
+
+def test_registration_rate_limit_blocks_fourth_attempt(
+    client,
+    monkeypatch,
+):
+    def reject_registration(**kwargs):
+        raise ValueError("Test registration failure.")
+
+    monkeypatch.setattr(
+        auth_routes,
+        "register_user",
+        reject_registration,
+    )
+
+    for _ in range(3):
+        response = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": TEST_EMAIL,
+                "password": TEST_PASSWORD,
+            },
+        )
+
+        assert response.status_code == 409
+
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": TEST_EMAIL,
+            "password": TEST_PASSWORD,
+        },
+    )
+
+    assert response.status_code == 429
+    assert int(response.headers["retry-after"]) > 0
+
+
+def test_login_and_registration_have_separate_limits(
+    client,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        auth_routes,
+        "register_user",
+        lambda **kwargs: (_ for _ in ()).throw(
+            ValueError("Test registration failure.")
+        ),
+    )
+
+    for _ in range(3):
+        response = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": TEST_EMAIL,
+                "password": TEST_PASSWORD,
+            },
+        )
+
+        assert response.status_code == 409
+
+    response = client.post(
+        "/api/v1/auth/login",
+        data={
+            "username": "unknown@example.com",
+            "password": TEST_PASSWORD,
+        },
+    )
+
+    assert response.status_code == 401

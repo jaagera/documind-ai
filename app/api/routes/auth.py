@@ -1,11 +1,19 @@
-
 import logging
+import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
-from app.core.security import create_access_token, verify_password
+from app.core.security import (
+    create_access_token,
+    hash_password,
+    verify_password,
+)
+from app.core.rate_limiter import (
+    login_rate_limit,
+    registration_rate_limit,
+)
 from app.db.models import User
 from app.db.session import get_db
 from app.schemas.auth import (
@@ -23,6 +31,13 @@ router = APIRouter(
     tags=["Authentication"],
 )
 
+# Generate one dummy Argon2 hash when the application starts.
+# It is used when a login email does not exist, so password
+# verification still takes place in that case.
+_DUMMY_PASSWORD_HASH = hash_password(
+    secrets.token_urlsafe(32)
+)
+
 
 @router.post(
     "/register",
@@ -32,6 +47,7 @@ router = APIRouter(
 def register(
     payload: UserRegister,
     db: Session = Depends(get_db),
+    _: None = Depends(registration_rate_limit),
 ):
     try:
         user = register_user(
@@ -52,7 +68,9 @@ def register(
         ) from None
 
     except Exception:
-        logger.exception("Unexpected user registration failure.")
+        logger.exception(
+            "Unexpected user registration failure."
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Account registration failed. Please try again.",
@@ -62,6 +80,7 @@ def register(
 @router.post(
     "/login",
     response_model=TokenResponse,
+    dependencies=[Depends(login_rate_limit)],
 )
 def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
@@ -75,9 +94,25 @@ def login(
         .first()
     )
 
-    if user is None or not verify_password(
+    # Always perform password verification, even when the
+    # supplied email does not belong to an existing account.
+    password_hash_to_check = (
+        user.password_hash
+        if user is not None
+        else _DUMMY_PASSWORD_HASH
+    )
+
+    password_is_valid = verify_password(
         form_data.password,
-        user.password_hash,
+        password_hash_to_check,
+    )
+
+    # Use the same response for unknown emails, incorrect
+    # passwords, and inactive accounts.
+    if (
+        user is None
+        or not password_is_valid
+        or not user.is_active
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -85,13 +120,9 @@ def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This account is inactive.",
-        )
-
-    access_token = create_access_token(subject=user.id)
+    access_token = create_access_token(
+        subject=user.id
+    )
 
     return TokenResponse(
         access_token=access_token,
