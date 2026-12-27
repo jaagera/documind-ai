@@ -1,7 +1,0 @@
-DocuMind AI Test Document
-
-DocuMind AI helps users upload documents,
-search their contents, and ask questions.
-
-The secret test code is DOCU-2026.
-The application supports PDF and TXT files.
