@@ -3,10 +3,10 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import jwt
-from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
 from jwt.exceptions import InvalidTokenError
 from pwdlib import PasswordHash
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from app.core.config import (
@@ -16,6 +16,29 @@ from app.core.config import (
 )
 from app.db.models import User
 from app.db.session import get_db
+
+
+# --------------------------------------------------
+# SECURITY CONFIGURATION
+# --------------------------------------------------
+
+def validate_jwt_configuration() -> None:
+    """Validate JWT configuration before token operations."""
+
+    if not JWT_SECRET_KEY or len(JWT_SECRET_KEY) < 32:
+        raise RuntimeError(
+            "JWT_SECRET_KEY must contain at least 32 characters."
+        )
+
+    if JWT_ALGORITHM != "HS256":
+        raise RuntimeError(
+            "JWT_ALGORITHM must be HS256."
+        )
+
+    if ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
+        raise RuntimeError(
+            "ACCESS_TOKEN_EXPIRE_MINUTES must be positive."
+        )
 
 
 # --------------------------------------------------
@@ -62,10 +85,7 @@ def create_access_token(
 ) -> str:
     """Generate a signed JWT access token."""
 
-    if not JWT_SECRET_KEY or len(JWT_SECRET_KEY) < 32:
-        raise RuntimeError(
-            "JWT_SECRET_KEY is not properly configured."
-        )
+    validate_jwt_configuration()
 
     now = datetime.now(timezone.utc)
 
@@ -96,15 +116,12 @@ def create_access_token(
 def decode_access_token(token: str) -> dict:
     """Decode and validate a JWT access token."""
 
-    if not JWT_SECRET_KEY:
-        raise RuntimeError(
-            "JWT_SECRET_KEY is not configured."
-        )
+    validate_jwt_configuration()
 
     payload = jwt.decode(
         token,
         JWT_SECRET_KEY,
-        algorithms=[JWT_ALGORITHM],
+        algorithms=["HS256"],
         options={
             "require": ["sub", "exp", "iat", "type"],
         },
@@ -143,10 +160,14 @@ def get_current_user(
 
     try:
         payload = decode_access_token(token)
-
         user_id = UUID(payload["sub"])
 
-    except (InvalidTokenError, ValueError, KeyError, TypeError):
+    except (
+        InvalidTokenError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ):
         raise credentials_exception from None
 
     user = (
