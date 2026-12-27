@@ -259,7 +259,9 @@ def test_get_document_chunks_rejects_wrong_owner(monkeypatch):
 # RESTORE DOCUMENT CHUNKS
 # --------------------------------------------------
 
-def test_restore_document_chunks_preserves_original_ids(monkeypatch):
+def test_restore_document_chunks_preserves_original_data_using_upsert(
+    monkeypatch,
+):
     collection = setup_vector_store(monkeypatch)
 
     chunks = [
@@ -269,6 +271,7 @@ def test_restore_document_chunks_preserves_original_ids(monkeypatch):
             "metadata": {
                 "document_id": "doc-1",
                 "user_id": TEST_USER_ID,
+                "page": 1,
             },
             "embedding": [0.1, 0.2],
         },
@@ -278,6 +281,7 @@ def test_restore_document_chunks_preserves_original_ids(monkeypatch):
             "metadata": {
                 "document_id": "doc-1",
                 "user_id": TEST_USER_ID,
+                "page": 2,
             },
             "embedding": [0.3, 0.4],
         },
@@ -288,27 +292,36 @@ def test_restore_document_chunks_preserves_original_ids(monkeypatch):
         user_id=TEST_USER_ID,
     )
 
-    assert collection.last_add is not None
-    assert collection.last_add["ids"] == ["chunk-1", "chunk-2"]
-    assert collection.last_add["documents"] == [
+    assert collection.last_upsert is not None
+    assert collection.last_upsert["ids"] == [
+        "chunk-1",
+        "chunk-2",
+    ]
+
+    assert collection.last_upsert["documents"] == [
         "First chunk",
         "Second chunk",
     ]
-    assert collection.last_add["embeddings"] == [
+
+    assert collection.last_upsert["embeddings"] == [
         [0.1, 0.2],
         [0.3, 0.4],
     ]
-    assert collection.last_add["metadatas"] == [
+
+    assert collection.last_upsert["metadatas"] == [
         {
             "document_id": "doc-1",
             "user_id": TEST_USER_ID,
+            "page": 1,
         },
         {
             "document_id": "doc-1",
             "user_id": TEST_USER_ID,
+            "page": 2,
         },
     ]
-    assert collection.last_upsert is None
+
+    assert collection.last_add is None
 
 
 def test_restore_document_chunks_handles_empty_list(monkeypatch):
@@ -319,6 +332,7 @@ def test_restore_document_chunks_handles_empty_list(monkeypatch):
         user_id=TEST_USER_ID,
     )
 
+    assert collection.last_upsert is None
     assert collection.last_add is None
 
 
@@ -343,6 +357,7 @@ def test_restore_document_chunks_rejects_another_user(monkeypatch):
             user_id=TEST_USER_ID,
         )
 
+    assert collection.last_upsert is None
     assert collection.last_add is None
 
 
@@ -376,6 +391,7 @@ def test_restore_document_chunks_rejects_mixed_owners(monkeypatch):
             user_id=TEST_USER_ID,
         )
 
+    assert collection.last_upsert is None
     assert collection.last_add is None
 
 
@@ -409,6 +425,7 @@ def test_restore_document_chunks_rejects_mixed_documents(monkeypatch):
             user_id=TEST_USER_ID,
         )
 
+    assert collection.last_upsert is None
     assert collection.last_add is None
 
 

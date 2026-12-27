@@ -790,7 +790,7 @@ def restore_document_chunks(
             "Restored chunk IDs must be unique."
         )
 
-    _collection.add(
+    _collection.upsert(
         ids=ids,
         documents=documents,
         metadatas=metadatas,
