@@ -1,3 +1,4 @@
+import os
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1795,3 +1796,113 @@ def test_ingestion_does_not_overwrite_preexisting_document_path(
 
     assert stored_file.read_bytes() == b"Protected existing content."
     assert document_service.list_documents(user_id=TEST_USER_ID) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-specific security test.")
+def test_windows_validate_path_rejects_reparse_directory(
+    monkeypatch,
+    tmp_path,
+):
+    reparse_directory = tmp_path / "junction"
+    reparse_directory.mkdir()
+
+    original_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        if Path(path) == reparse_directory:
+            return SimpleNamespace(
+                st_mode=document_service.stat.S_IFDIR | 0o755,
+                st_file_attributes=document_service._WINDOWS_REPARSE_POINT,
+            )
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(document_service.os, "lstat", fake_lstat)
+
+    with pytest.raises(OSError, match="reparse point"):
+        document_service._windows_validate_path(reparse_directory)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-specific security test.")
+def test_windows_open_regular_file_rejects_reparse_file(
+    monkeypatch,
+    tmp_path,
+):
+    file_path = tmp_path / "linked.txt"
+    file_path.write_text("Protected content.")
+
+    original_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        if Path(path) == file_path:
+            return SimpleNamespace(
+                st_mode=document_service.stat.S_IFREG | 0o600,
+                st_file_attributes=document_service._WINDOWS_REPARSE_POINT,
+            )
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(document_service.os, "lstat", fake_lstat)
+
+    with pytest.raises(OSError, match="regular"):
+        document_service._windows_open_regular_file(file_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-specific security test.")
+def test_windows_unlink_rejects_reparse_file(
+    monkeypatch,
+    tmp_path,
+):
+    file_path = tmp_path / "linked.txt"
+    file_path.write_text("Protected content.")
+
+    original_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        if Path(path) == file_path:
+            return SimpleNamespace(
+                st_mode=document_service.stat.S_IFREG | 0o600,
+                st_file_attributes=document_service._WINDOWS_REPARSE_POINT,
+            )
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(document_service.os, "lstat", fake_lstat)
+
+    with pytest.raises(OSError, match="non-regular"):
+        document_service._unlink_regular_file(file_path)
+
+    assert file_path.read_text() == "Protected content."
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-specific security test.")
+def test_windows_write_manifest_rejects_reparse_file(
+    monkeypatch,
+    tmp_path,
+):
+    setup_test_storage(monkeypatch, tmp_path)
+
+    manifest_path = document_service.MANIFEST_PATH
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    original_content = b'{"protected": true}'
+    manifest_path.write_bytes(original_content)
+
+    original_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        if Path(path) == manifest_path:
+            return SimpleNamespace(
+                st_mode=document_service.stat.S_IFREG | 0o600,
+                st_file_attributes=document_service._WINDOWS_REPARSE_POINT,
+            )
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(document_service.os, "lstat", fake_lstat)
+
+    documents = [
+        {"id": DOC_ID_1, "filename": "report.txt"}
+    ]
+
+    with pytest.raises(document_service.DocumentManifestError):
+        document_service._write_manifest(documents)
+
+    assert manifest_path.read_bytes() == original_content
+    assert list(manifest_path.parent.glob(".documents-*.tmp")) == []

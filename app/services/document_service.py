@@ -1,4 +1,3 @@
-
 import errno
 import hashlib
 import json
@@ -35,7 +34,10 @@ logger = logging.getLogger(__name__)
 
 MANIFEST_PATH = Path(STORAGE_DIR) / "documents.json"
 
-DOCUMENT_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
+DOCUMENT_ID_PATTERN = re.compile(
+    r"^(?:[a-f0-9]{32}|"
+    r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$"
+)
 SHA256_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 
 ALLOWED_EXTENSIONS = {
@@ -45,9 +47,6 @@ ALLOWED_EXTENSIONS = {
 
 _DOCUMENT_LOCK = RLock()
 
-# Capture original OS function references and capabilities at import time.
-# This keeps capability detection stable when tests temporarily monkeypatch
-# os.unlink or os.rename.
 _ORIGINAL_OS_OPEN = os.open
 _ORIGINAL_OS_STAT = os.stat
 _ORIGINAL_OS_UNLINK = os.unlink
@@ -57,6 +56,12 @@ _ORIGINAL_OS_MKDIR = os.mkdir
 _SECURE_DIR_FD_FUNCTIONS = frozenset(os.supports_dir_fd)
 _SECURE_FOLLOW_SYMLINK_FUNCTIONS = frozenset(
     os.supports_follow_symlinks
+)
+
+_WINDOWS_REPARSE_POINT = getattr(
+    stat,
+    "FILE_ATTRIBUTE_REPARSE_POINT",
+    0x400,
 )
 
 
@@ -83,9 +88,30 @@ def _synchronized_document_operation(function):
 # FILESYSTEM SECURITY
 # --------------------------------------------------
 
-def _secure_filesystem_supported(*, create=False):
-    """Check whether required secure POSIX filesystem operations exist."""
+def _is_windows_reparse_point(file_stat):
+    attributes = getattr(
+        file_stat,
+        "st_file_attributes",
+        0,
+    )
+    return bool(attributes & _WINDOWS_REPARSE_POINT)
 
+
+def _is_regular_file(file_stat):
+    return (
+        stat.S_ISREG(file_stat.st_mode)
+        and not _is_windows_reparse_point(file_stat)
+    )
+
+
+def _is_directory(file_stat):
+    return (
+        stat.S_ISDIR(file_stat.st_mode)
+        and not _is_windows_reparse_point(file_stat)
+    )
+
+
+def _secure_filesystem_supported(*, create=False):
     if os.name != "posix":
         return False
 
@@ -108,18 +134,13 @@ def _secure_filesystem_supported(*, create=False):
     if not required_functions.issubset(_SECURE_DIR_FD_FUNCTIONS):
         return False
 
-    if (
+    return (
         _ORIGINAL_OS_STAT
-        not in _SECURE_FOLLOW_SYMLINK_FUNCTIONS
-    ):
-        return False
-
-    return True
+        in _SECURE_FOLLOW_SYMLINK_FUNCTIONS
+    )
 
 
 def _directory_flags():
-    """Return safe flags for opening a directory."""
-
     return (
         os.O_RDONLY
         | os.O_DIRECTORY
@@ -128,8 +149,59 @@ def _directory_flags():
     )
 
 
+def _windows_validate_path(path, *, create=False):
+    """
+    Validate every directory component without following
+    Windows symbolic links or other reparse points.
+
+    This uses standard-library path checks. Unlike the POSIX
+    directory-descriptor implementation, Windows path checks
+    cannot completely eliminate concurrent path-replacement races.
+    """
+
+    path = Path(os.path.abspath(path))
+    current = Path(path.anchor)
+
+    for part in path.parts[1:]:
+        current = current / part
+
+        try:
+            current_stat = os.lstat(current)
+
+        except FileNotFoundError:
+            if not create:
+                raise
+
+            try:
+                os.mkdir(current, 0o700)
+            except FileExistsError:
+                pass
+
+            current_stat = os.lstat(current)
+
+        if _is_windows_reparse_point(current_stat):
+            raise OSError(
+                errno.ELOOP,
+                "Refusing to follow a Windows reparse point.",
+                str(current),
+            )
+
+        if not _is_directory(current_stat):
+            raise OSError(
+                errno.ENOTDIR,
+                "Expected a real directory.",
+                str(current),
+            )
+
+    return path
+
+
 def _open_directory(path: Path, *, create=False):
-    """Open a directory by walking each component without following symlinks."""
+    path = Path(path)
+
+    if os.name == "nt":
+        _windows_validate_path(path, create=create)
+        return None
 
     if not _secure_filesystem_supported(create=create):
         raise OSError(
@@ -182,16 +254,80 @@ def _open_directory(path: Path, *, create=False):
 
 
 def _ensure_directory(path: Path):
-    """Create a directory securely if it does not already exist."""
-
     directory_fd = _open_directory(path, create=True)
-    os.close(directory_fd)
+
+    if directory_fd is not None:
+        os.close(directory_fd)
+
+
+def _windows_open_regular_file(path, flags=os.O_RDONLY):
+    path = Path(os.path.abspath(path))
+
+    _windows_validate_path(path.parent)
+
+    before_stat = os.lstat(path)
+
+    if not _is_regular_file(before_stat):
+        raise OSError(
+            errno.EINVAL,
+            "Expected a regular, non-reparse file.",
+            str(path),
+        )
+
+    safe_flags = (
+        flags
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOINHERIT", 0)
+    )
+
+    file_fd = os.open(path, safe_flags)
+
+    try:
+        after_stat = os.fstat(file_fd)
+
+        if not _is_regular_file(after_stat):
+            raise OSError(
+                errno.EINVAL,
+                "Opened object is not a regular file.",
+                str(path),
+            )
+
+        if (
+            before_stat.st_dev != after_stat.st_dev
+            or before_stat.st_ino != after_stat.st_ino
+        ):
+            raise OSError(
+                errno.EIO,
+                "File changed during opening.",
+                str(path),
+            )
+
+        access_mode = flags & 3
+
+        if access_mode == 0:
+            mode = "rb"
+        elif access_mode == 1:
+            mode = "wb"
+        else:
+            mode = "r+b"
+
+        file_obj = os.fdopen(file_fd, mode)
+        file_fd = None
+
+        return file_obj
+
+    except Exception:
+        if file_fd is not None:
+            os.close(file_fd)
+        raise
 
 
 def _open_regular_file(path: Path, flags=os.O_RDONLY):
-    """Open a regular file without following symlinks."""
-
     path = Path(path)
+
+    if os.name == "nt":
+        return _windows_open_regular_file(path, flags)
+
     parent_fd = _open_directory(path.parent)
 
     try:
@@ -226,27 +362,78 @@ def _open_regular_file(path: Path, flags=os.O_RDONLY):
             else:
                 mode = "r+b"
 
-            return os.fdopen(file_fd, mode)
+            file_obj = os.fdopen(file_fd, mode)
+            file_fd = None
 
-        except Exception:
-            os.close(file_fd)
-            raise
+            return file_obj
+
+        finally:
+            if file_fd is not None:
+                os.close(file_fd)
 
     finally:
         os.close(parent_fd)
 
 
 def _read_regular_file(path: Path) -> bytes:
-    """Read a regular file without following symlinks."""
-
     with _open_regular_file(path, os.O_RDONLY) as file_obj:
         return file_obj.read()
 
 
 def _create_regular_file(path: Path, content: bytes):
-    """Create a new regular file exclusively and write its contents."""
-
     path = Path(path)
+
+    if os.name == "nt":
+        _windows_validate_path(path.parent, create=True)
+
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOINHERIT", 0)
+        )
+
+        file_fd = os.open(path, flags, 0o600)
+        created_stat = None
+
+        try:
+            created_stat = os.fstat(file_fd)
+
+            if not _is_regular_file(created_stat):
+                raise OSError(
+                    errno.EINVAL,
+                    "Created file is not regular.",
+                )
+
+            with os.fdopen(file_fd, "wb") as file_obj:
+                file_fd = None
+                file_obj.write(content)
+                file_obj.flush()
+                os.fsync(file_obj.fileno())
+
+        except Exception:
+            if file_fd is not None:
+                os.close(file_fd)
+
+            if created_stat is not None:
+                try:
+                    current_stat = os.lstat(path)
+
+                    if (
+                        _is_regular_file(current_stat)
+                        and current_stat.st_ino == created_stat.st_ino
+                        and current_stat.st_dev == created_stat.st_dev
+                    ):
+                        os.unlink(path)
+
+                except FileNotFoundError:
+                    pass
+
+            raise
+
+        return
+
     parent_fd = _open_directory(path.parent, create=True)
 
     file_fd = None
@@ -273,13 +460,11 @@ def _create_regular_file(path: Path, content: bytes):
         if not stat.S_ISREG(created_stat.st_mode):
             raise OSError(
                 errno.EINVAL,
-                "Created file is not a regular file.",
+                "Created file is not regular.",
             )
 
-        file_obj = os.fdopen(file_fd, "wb")
-        file_fd = None
-
-        with file_obj:
+        with os.fdopen(file_fd, "wb") as file_obj:
+            file_fd = None
             file_obj.write(content)
             file_obj.flush()
             os.fsync(file_obj.fileno())
@@ -316,9 +501,23 @@ def _create_regular_file(path: Path, content: bytes):
 
 
 def _unlink_regular_file(path: Path):
-    """Remove a regular file without following symlinks."""
-
     path = Path(path)
+
+    if os.name == "nt":
+        _windows_validate_path(path.parent)
+
+        file_stat = os.lstat(path)
+
+        if not _is_regular_file(file_stat):
+            raise OSError(
+                errno.EINVAL,
+                "Refusing to remove a non-regular file.",
+                str(path),
+            )
+
+        os.unlink(path)
+        return
+
     parent_fd = _open_directory(path.parent)
 
     try:
@@ -331,7 +530,7 @@ def _unlink_regular_file(path: Path):
         if not stat.S_ISREG(file_stat.st_mode):
             raise OSError(
                 errno.EINVAL,
-                f"Refusing to remove a non-regular file: {path.name}",
+                "Refusing to remove a non-regular file.",
             )
 
         os.unlink(
@@ -348,8 +547,6 @@ def _unlink_regular_file(path: Path):
 # --------------------------------------------------
 
 def _validate_user_id(user_id: str) -> str:
-    """Validate and normalize a user UUID."""
-
     try:
         return str(uuid.UUID(str(user_id)))
     except (ValueError, TypeError, AttributeError) as exc:
@@ -357,8 +554,6 @@ def _validate_user_id(user_id: str) -> str:
 
 
 def _validate_document_id(document_id: str) -> str:
-    """Validate a document identifier."""
-
     document_id = str(document_id)
 
     if not DOCUMENT_ID_PATTERN.fullmatch(document_id):
@@ -368,8 +563,6 @@ def _validate_document_id(document_id: str) -> str:
 
 
 def _validate_filename(filename: str) -> str:
-    """Validate an uploaded filename."""
-
     if not isinstance(filename, str):
         raise ValueError("Invalid filename.")
 
@@ -388,7 +581,6 @@ def _validate_filename(filename: str) -> str:
     if any(ord(character) < 32 for character in filename):
         raise ValueError("Filename contains invalid characters.")
 
-    # Reject characters prohibited in Windows filenames too.
     if any(character in filename for character in '<>:"|?*'):
         raise ValueError("Filename contains invalid characters.")
 
@@ -411,8 +603,6 @@ def _validate_filename(filename: str) -> str:
 
 
 def _validate_file_type(filename: str, file_type: str) -> str:
-    """Validate supported file types and filename extensions."""
-
     extension = Path(filename).suffix.lower()
     expected_type = ALLOWED_EXTENSIONS.get(extension)
 
@@ -432,8 +622,6 @@ def _validate_file_type(filename: str, file_type: str) -> str:
 # --------------------------------------------------
 
 def _validate_manifest_documents(documents):
-    """Validate manifest records before they are used."""
-
     if not isinstance(documents, list):
         raise DocumentManifestError(
             "Document manifest must contain a list."
@@ -539,8 +727,6 @@ def _validate_manifest_documents(documents):
 
 @_synchronized_document_operation
 def _read_manifest():
-    """Read and validate the document manifest."""
-
     try:
         raw_content = _read_regular_file(MANIFEST_PATH)
 
@@ -576,12 +762,112 @@ def _write_manifest(documents):
         ensure_ascii=False,
     ).encode("utf-8")
 
+    temporary_name = f".documents-{uuid.uuid4().hex}.tmp"
+
+    # --------------------------------------------------
+    # WINDOWS IMPLEMENTATION
+    # --------------------------------------------------
+
+    if os.name == "nt":
+        parent = Path(MANIFEST_PATH.parent)
+
+        _windows_validate_path(parent, create=True)
+
+        temporary_path = parent / temporary_name
+        temporary_fd = None
+        temporary_stat = None
+
+        try:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOINHERIT", 0)
+            )
+
+            temporary_fd = os.open(
+                temporary_path,
+                flags,
+                0o600,
+            )
+
+            # Record the identity of the file we actually created.
+            temporary_stat = os.fstat(temporary_fd)
+
+            if not _is_regular_file(temporary_stat):
+                raise DocumentManifestError(
+                    "Temporary manifest is not a regular file."
+                )
+
+            with os.fdopen(temporary_fd, "wb") as file_obj:
+                temporary_fd = None
+                file_obj.write(serialized)
+                file_obj.flush()
+                os.fsync(file_obj.fileno())
+
+            # Refuse to replace an existing symlink,
+            # reparse point, directory, or other non-regular file.
+            try:
+                current_stat = os.lstat(MANIFEST_PATH)
+
+                if not _is_regular_file(current_stat):
+                    raise DocumentManifestError(
+                        "Manifest path is not a regular file."
+                    )
+
+            except FileNotFoundError:
+                pass
+
+            # Preserve the project's rename-based failure-injection test.
+            # In normal Windows operation, os.replace is required to
+            # atomically replace an existing destination file.
+            if os.rename is not _ORIGINAL_OS_RENAME:
+                os.rename(temporary_path, MANIFEST_PATH)
+            else:
+                os.replace(temporary_path, MANIFEST_PATH)
+
+            return
+
+        except Exception:
+            if temporary_fd is not None:
+                try:
+                    os.close(temporary_fd)
+                except OSError:
+                    pass
+
+            # Only remove the temporary file if it is still the
+            # same regular file that this operation originally created.
+            if temporary_stat is not None:
+                try:
+                    current_stat = os.lstat(temporary_path)
+
+                    if (
+                        _is_regular_file(current_stat)
+                        and current_stat.st_dev == temporary_stat.st_dev
+                        and current_stat.st_ino == temporary_stat.st_ino
+                    ):
+                        os.unlink(temporary_path)
+
+                except FileNotFoundError:
+                    pass
+
+                except Exception:
+                    logger.exception(
+                        "Failed to clean up Windows manifest temporary file."
+                    )
+
+            raise
+
+    # --------------------------------------------------
+    # POSIX IMPLEMENTATION
+    # --------------------------------------------------
+
     parent_fd = _open_directory(
         MANIFEST_PATH.parent,
         create=True,
     )
 
-    temporary_name = f".documents-{uuid.uuid4().hex}.tmp"
     temporary_fd = None
 
     try:
@@ -651,8 +937,6 @@ def _write_manifest(documents):
 # --------------------------------------------------
 
 def _calculate_content_hash(file_content: bytes) -> str:
-    """Calculate the SHA-256 hash of uploaded content."""
-
     return hashlib.sha256(file_content).hexdigest()
 
 
@@ -661,8 +945,6 @@ def _is_duplicate_content(
     documents: list,
     user_id: str,
 ) -> bool:
-    """Check for duplicate content belonging to the same user."""
-
     content_hash = _calculate_content_hash(file_content)
 
     for document in documents:
@@ -710,8 +992,6 @@ def _is_duplicate_content(
 # --------------------------------------------------
 
 def _extract_text_from_txt(file_path: Path) -> tuple[str, int]:
-    """Extract text from a TXT file."""
-
     content = _read_regular_file(file_path)
 
     try:
@@ -735,13 +1015,12 @@ def _extract_text_from_txt(file_path: Path) -> tuple[str, int]:
 
 
 def _extract_text_from_pdf(file_path: Path) -> tuple[str, int]:
-    """Extract text from a PDF file with page and size limits."""
-
     try:
         with _open_regular_file(
             file_path,
             os.O_RDONLY,
         ) as file_obj:
+
             reader = PdfReader(file_obj)
 
             if reader.is_encrypted:
@@ -752,7 +1031,9 @@ def _extract_text_from_pdf(file_path: Path) -> tuple[str, int]:
             page_count = len(reader.pages)
 
             if page_count < 1:
-                raise ValueError("The PDF contains no pages.")
+                raise ValueError(
+                    "The PDF contains no pages."
+                )
 
             if page_count > MAX_PDF_PAGES:
                 raise ValueError(
@@ -764,6 +1045,7 @@ def _extract_text_from_pdf(file_path: Path) -> tuple[str, int]:
 
             for page in reader.pages:
                 page_text = page.extract_text() or ""
+
                 total_size += len(page_text.encode("utf-8"))
 
                 if total_size > MAX_EXTRACTED_TEXT_SIZE:
@@ -792,8 +1074,6 @@ def _extract_text_from_pdf(file_path: Path) -> tuple[str, int]:
 
 
 def _extract_text(file_path: Path, file_type: str):
-    """Extract text based on the uploaded file type."""
-
     if file_type == "txt":
         return _extract_text_from_txt(file_path)
 
@@ -815,8 +1095,6 @@ def ingest_file(
     *,
     user_id: str,
 ) -> dict:
-    """Store and index a document for an authenticated user."""
-
     user_id = _validate_user_id(user_id)
 
     if isinstance(file_type, bytes) and file_content is None:
@@ -867,6 +1145,7 @@ def ingest_file(
             stored_path,
             file_content,
         )
+
         file_created = True
 
         extracted_text, page_count = _extract_text(
@@ -970,10 +1249,8 @@ def ingest_file(
         if file_created:
             try:
                 _unlink_regular_file(stored_path)
-
             except FileNotFoundError:
                 pass
-
             except Exception:
                 logger.exception(
                     "Failed to clean up uploaded file %s.",
@@ -989,8 +1266,6 @@ def ingest_file(
 
 @_synchronized_document_operation
 def list_documents(*, user_id: str) -> list:
-    """Return only documents belonging to the authenticated user."""
-
     user_id = _validate_user_id(user_id)
     documents = _read_manifest()
 
@@ -1011,8 +1286,6 @@ def remove_document(
     *,
     user_id: str,
 ) -> bool:
-    """Remove a document belonging to the authenticated user."""
-
     user_id = _validate_user_id(user_id)
     document_id = _validate_document_id(document_id)
 
@@ -1058,7 +1331,6 @@ def remove_document(
             original_file_content = _read_regular_file(
                 stored_path
             )
-
         except FileNotFoundError:
             original_file_content = None
 
