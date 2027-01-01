@@ -1,7 +1,7 @@
 
 "use strict";
 
-const API_BASE = "https://documind-ai-l8uy.onrender.com/api/v1";
+const API_BASE = `${window.location.origin}/api/v1`;
 const TOKEN_KEY = "documind_access_token";
 const EMAIL_KEY = "documind_user_email";
 

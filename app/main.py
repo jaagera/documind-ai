@@ -1,9 +1,12 @@
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import auth, chat, documents, health
 from app.core.config import (
@@ -15,6 +18,9 @@ from app.services.storage_reconciliation import reconcile_storage
 
 
 logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = BASE_DIR / "frontend"
 
 
 @asynccontextmanager
@@ -68,7 +74,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Before startup, readiness must not assume storage is healthy.
 app.state.storage_reconciliation = {
     "status": "not_run",
     "issues_count": 0,
@@ -83,16 +88,26 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Frontend static assets
+app.mount(
+    "/css",
+    StaticFiles(directory=str(FRONTEND_DIR / "css")),
+    name="frontend-css",
+)
+
+app.mount(
+    "/js",
+    StaticFiles(directory=str(FRONTEND_DIR / "js")),
+    name="frontend-js",
+)
+
+# API routes
 app.include_router(health.router, prefix="/api/v1")
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(documents.router, prefix="/api/v1")
 app.include_router(chat.router, prefix="/api/v1")
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 def root():
-    return {
-        "message": "Welcome to DocuMind AI",
-        "docs": "/docs",
-        "health": "/api/v1/health",
-    }
+    return FileResponse(FRONTEND_DIR / "index.html")
